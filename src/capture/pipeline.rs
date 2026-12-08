@@ -1,5 +1,5 @@
 //! Real recording pipeline: Windows Graphics Capture (WGC) with an automatic
-//! GDI compatibility fallback, WASAPI audio, and the multi-track muxer.
+//! GDI compatibility fallback, WASAPI audio, and direct GPU-resident MF encoding.
 //!
 //! Ported from `samples/recorder.rs` with these adaptations:
 //!
@@ -13,22 +13,27 @@
 //!
 //! The caller (see `capture/recorder.rs`) owns the stop signal and the output
 //! path; [`start_recording`] consumes both and returns an [`ActiveRecording`]
-//! whose `stop()` finalizes the file (and muxes the mic track when separate
-//! audio was requested).
+//! whose `stop()` finalizes the MP4 (with integrated multi-track AAC audio when
+//! separate audio tracks were requested).
 
 use std::path::{Path, PathBuf};
 use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 use std::thread;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND};
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC,
     CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetMonitorInfoW, HBITMAP,
     HDC, HGDIOBJ, HMONITOR, MONITORINFO, ROP_CODE, ReleaseDC, SRCCOPY, SelectObject,
+};
+use windows::Win32::System::Threading::{
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SetWaitableTimer,
+    TIMER_ALL_ACCESS, WaitForSingleObject,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CURSOR_SHOWING, CURSORINFO, DI_NORMAL, DrawIconEx, GetCursorInfo, GetIconInfo, HICON,
@@ -36,12 +41,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows_capture::{
     capture::{Context, GraphicsCaptureApiHandler},
-    encoder::{
-        AudioSettingsBuilder, ContainerSettingsBuilder, VideoEncoder, VideoSettingsBuilder,
-        VideoSettingsSubType,
-    },
     frame::Frame,
-    graphics_capture_api::InternalCaptureControl,
+    graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl},
     monitor::Monitor,
     settings::{
         ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
@@ -51,7 +52,15 @@ use windows_capture::{
 };
 
 use crate::{
-    capture::audio::{AudioPipeline, CHANNELS, SAMPLE_RATE},
+    capture::{
+        adaptive::{
+            AdaptiveQuality, apply_low_impact_thread_priority, resolve_video_settings,
+            scale_output_dimensions,
+        },
+        audio::AudioPipeline,
+        gpu_encoder::{GpuAudioSink, GpuEncoderConfig, GpuVideoEncoder, create_d3d11_device_for_monitor},
+        hardware::{HardwareProfile, is_frame_all_black},
+    },
     config::{AppConfig, CaptureTarget},
     log,
 };
@@ -64,9 +73,12 @@ struct WgcFlags {
     output: PathBuf,
     fps: u32,
     bitrate: u32,
+    max_output_dims: Option<(u32, u32)>,
+    lower_thread_priority: bool,
+    check_hybrid_black_frame: bool,
+    separate_audio_tracks: bool,
     stop: Arc<AtomicBool>,
     audio: Option<AudioPipeline>,
-    mic_pcm_path: Option<PathBuf>,
     finalization_error: Arc<Mutex<Option<String>>>,
     /// Destination of the first-frame still shown by the Recording view.
     /// `None` when the local app-data directory is unavailable; the session
@@ -77,25 +89,44 @@ struct WgcFlags {
     /// and the audio sinks gate on it so every track shares the video's
     /// origin (see the sink closures in [`WgcCapture::new`]).
     first_frame: Arc<AtomicBool>,
+    dropped_frames: Arc<AtomicU64>,
+    active_fps: Arc<AtomicU32>,
 }
 
 struct WgcCapture {
+    device: ID3D11Device,
+    device_context: ID3D11DeviceContext,
     /// Created lazily on the first frame — its even-rounded resolution is
     /// that frame's, never a value measured before capture started. `None`
     /// until then; taken and finalized in [`Drop for WgcCapture`].
-    encoder: Arc<Mutex<Option<VideoEncoder>>>,
+    encoder: Option<GpuVideoEncoder>,
+    /// Lock-free one-time publication of the encoder's audio sink handle for
+    /// the WASAPI audio writer thread.
+    shared_audio_sink: Arc<OnceLock<Arc<GpuAudioSink>>>,
     /// Even-rounded (target) output dimensions, fixed by the first frame.
     target: Option<(u32, u32)>,
     fps: u32,
     bitrate: u32,
+    max_output_dims: Option<(u32, u32)>,
+    check_hybrid_black_frame: bool,
     output: PathBuf,
     audio_enabled: bool,
+    separate_audio_tracks: bool,
     first_frame: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     audio: Option<AudioPipeline>,
     finalization_error: Arc<Mutex<Option<String>>>,
     frame_interval: Duration,
     last_frame: Option<Instant>,
+    /// `SystemRelativeTime` (100 ns ticks) of the most recently accepted WGC
+    /// frame, used for jitter-free frame-rate throttling when cursor capture
+    /// generates extra frame-arrived events.
+    last_frame_ts: Option<i64>,
+    first_frame_ts: Option<i64>,
+    capture_started_at: Option<Instant>,
+    adaptive: AdaptiveQuality,
+    dropped_frames: Arc<AtomicU64>,
+    active_fps: Arc<AtomicU32>,
     /// Logs the first size mismatch once per recording, not per frame.
     letterbox_warned: bool,
     /// First-frame thumbnail destination; taken once the PNG is written so a
@@ -103,85 +134,95 @@ struct WgcCapture {
     thumbnail: Option<PathBuf>,
 }
 
+// D3D11/MF interfaces are MTA-agile and multithread-protected by GpuVideoEncoder.
+unsafe impl Send for WgcCapture {}
+
+/// Resolves the QPC timestamp (100 ns ticks) for the first video frame.
+///
+/// Prefers WGC's `SystemRelativeTime` when it shares the same QPC epoch as
+/// `qpc_100ns()` (within 0.5 s) so audio `t = 0` matches `VideoEncoder`'s
+/// `first_timestamp` directly; otherwise falls back to `arrival_qpc`.
+fn resolve_wgc_origin_qpc(frame_ts: Option<i64>, arrival_qpc: u64) -> u64 {
+    const MAX_EPOCH_DELTA_100NS: i128 = 5_000_000; // 0.5 s
+    if let Some(ts) = frame_ts {
+        if ts > 0 && (i128::from(ts) - i128::from(arrival_qpc)).abs() < MAX_EPOCH_DELTA_100NS {
+            return ts as u64;
+        }
+    }
+    arrival_qpc
+}
+
+/// Decides whether a WGC frame should be accepted under the target
+/// `frame_interval`. Uses WGC `SystemRelativeTime` timestamps when available
+/// with a small jitter tolerance (10% of `frame_interval`, capped at 3 ms) so
+/// vsync jitter does not halve 30 fps on 60 Hz displays while still dropping
+/// high-rate cursor-move bursts.
+fn should_accept_wgc_frame(
+    frame_ts: Option<i64>,
+    last_frame_ts: Option<i64>,
+    now: Instant,
+    last_frame: Option<Instant>,
+    frame_interval: Duration,
+) -> bool {
+    let interval_100ns = (frame_interval.as_nanos() / 100) as i64;
+    let tolerance_100ns = (interval_100ns / 10).min(30_000); // max 3 ms
+    if let (Some(ts), Some(last_ts)) = (frame_ts, last_frame_ts) {
+        let delta = ts - last_ts;
+        if delta < 0 {
+            // Clock reset or non-monotonic driver timestamp: accept and re-anchor.
+            return true;
+        }
+        return delta >= interval_100ns.saturating_sub(tolerance_100ns);
+    }
+    let tolerance = Duration::from_nanos((tolerance_100ns.max(0) as u64) * 100);
+    !last_frame.is_some_and(|last| now.duration_since(last) < frame_interval.saturating_sub(tolerance))
+}
+
 impl GraphicsCaptureApiHandler for WgcCapture {
     type Flags = WgcFlags;
     type Error = Box<dyn std::error::Error + Send + Sync>;
 
     fn new(mut ctx: Context<Self::Flags>) -> Result<Self, Self::Error> {
+        apply_low_impact_thread_priority(ctx.flags.lower_thread_priority);
         let audio_enabled = ctx.flags.audio.is_some();
-        let frame_interval = Duration::from_secs_f64(1.0 / ctx.flags.fps.max(1) as f64);
+        let separate_audio_tracks = audio_enabled && ctx.flags.separate_audio_tracks;
+        let fps = ctx.flags.fps.max(1);
+        let frame_interval = Duration::from_secs_f64(1.0 / fps as f64);
         log::log(&format!(
-            "WGC: awaiting the first frame to size the encoder @ {}fps (audio_enabled={audio_enabled}) to {}",
-            ctx.flags.fps,
+            "WGC: awaiting the first frame to size the GPU encoder @ {}fps (audio_enabled={audio_enabled}, separate_tracks={separate_audio_tracks}) to {}",
+            fps,
             ctx.flags.output.display()
         ));
 
-        let shared_encoder: Arc<Mutex<Option<VideoEncoder>>> = Arc::new(Mutex::new(None));
+        let shared_audio_sink: Arc<OnceLock<Arc<GpuAudioSink>>> = Arc::new(OnceLock::new());
         let mut audio = ctx.flags.audio.take();
         let video_started = ctx.flags.first_frame.clone();
-        // Separate clone for the mic sink: the primary closure below moves
-        // the first one.
-        let video_started_for_mic = video_started.clone();
 
         if let Some(ref mut audio_pipe) = audio {
-            let enc = shared_encoder.clone();
+            let primary_audio = Arc::clone(&shared_audio_sink);
+            let video_started_primary = video_started.clone();
             let primary_sink = move |data: &[u8]| {
-                let mut guard = enc.lock().unwrap_or_else(|e| e.into_inner());
-                // A/V sync: the video origin (t=0 for every track) is the
-                // first video frame's SystemRelativeTime (WGC timestamps are
-                // QPC-derived 100 ns ticks). The encoder's audio path
-                // timestamps buffers with a monotonic sample counter that
-                // starts at its first buffer, so audio that arrives before
-                // the first frame is dropped here rather than written with a
-                // shifted offset — the counter then starts exactly at the
-                // video origin. (WASAPI packets are stamped internally on
-                // the same QPC clock, but the encoder ignores wall
-                // timestamps for audio, so the gate is what aligns the
-                // clocks.)
-                let Some(encoder) = guard.as_mut() else {
-                    if video_started.load(Ordering::Acquire) {
-                        return Err("Encoder already finalized".to_string());
-                    }
+                if !video_started_primary.load(Ordering::Acquire) {
                     return Ok(()); // still waiting for the first video frame
-                };
-                encoder.send_audio_buffer(data, 0).map_err(|e| e.to_string())
+                }
+                if let Some(sink) = primary_audio.get() {
+                    sink.send_primary(data);
+                }
+                Ok(())
             };
 
             let secondary_sink: Option<Box<dyn FnMut(&[u8]) -> Result<(), String> + Send>> =
-                if let Some(ref mic_path) = ctx.flags.mic_pcm_path {
-                    // The mic file is created on the first write after the
-                    // video origin, so a session cancelled while waiting
-                    // leaves no file behind.
-                    let video_started = video_started_for_mic;
-                    let file = Arc::new(Mutex::new(None::<std::fs::File>));
-                    let path = mic_path.clone();
-                    let mut create_failed = false;
+                if separate_audio_tracks {
+                    let secondary_audio = Arc::clone(&shared_audio_sink);
+                    let video_started_secondary = video_started.clone();
                     Some(Box::new(move |data: &[u8]| {
-                        if !video_started.load(Ordering::Acquire) {
+                        if !video_started_secondary.load(Ordering::Acquire) {
                             return Ok(()); // dropped: before the A/V origin
                         }
-                        let mut guard = file.lock().unwrap_or_else(|e| e.into_inner());
-                        if guard.is_none() {
-                            match std::fs::File::create(&path) {
-                                Ok(created) => *guard = Some(created),
-                                Err(e) => {
-                                    if !create_failed {
-                                        create_failed = true;
-                                        log::log(&format!(
-                                            "Failed to create mic pcm file {}: {e}; recording without the separate mic track",
-                                            path.display()
-                                        ));
-                                    }
-                                    return Ok(());
-                                }
-                            }
+                        if let Some(sink) = secondary_audio.get() {
+                            sink.send_secondary(data);
                         }
-                        use std::io::Write;
-                        guard
-                            .as_mut()
-                            .expect("file created above")
-                            .write_all(data)
-                            .map_err(|e| format!("Mic write error: {e}"))
+                        Ok(())
                     }))
                 } else {
                     None
@@ -189,24 +230,35 @@ impl GraphicsCaptureApiHandler for WgcCapture {
 
             audio_pipe.begin_with_sinks(primary_sink, secondary_sink)?;
             log::log(&format!(
-                "WGC: WASAPI audio sink actively connected (separate_tracks={}).",
-                ctx.flags.mic_pcm_path.is_some()
+                "WGC: WASAPI audio sink actively connected (separate_tracks={separate_audio_tracks}).",
             ));
         }
 
         Ok(Self {
-            encoder: shared_encoder,
+            device: ctx.device,
+            device_context: ctx.device_context,
+            encoder: None,
+            shared_audio_sink,
             target: None,
-            fps: ctx.flags.fps.max(1),
+            fps,
             bitrate: ctx.flags.bitrate,
+            max_output_dims: ctx.flags.max_output_dims,
+            check_hybrid_black_frame: ctx.flags.check_hybrid_black_frame,
             output: ctx.flags.output,
             audio_enabled,
+            separate_audio_tracks,
             first_frame: ctx.flags.first_frame,
             stop: ctx.flags.stop,
             audio,
             finalization_error: ctx.flags.finalization_error,
             frame_interval,
             last_frame: None,
+            last_frame_ts: None,
+            first_frame_ts: None,
+            capture_started_at: None,
+            adaptive: AdaptiveQuality::new(fps),
+            dropped_frames: ctx.flags.dropped_frames,
+            active_fps: ctx.flags.active_fps,
             letterbox_warned: false,
             thumbnail: ctx.flags.thumbnail.take(),
         })
@@ -222,58 +274,109 @@ impl GraphicsCaptureApiHandler for WgcCapture {
             return Ok(());
         }
 
-        // Throttle frames to the configured framerate so high-refresh monitors
-        // (144Hz+) do not flood the encoder queue and cause video lag.
         let now = Instant::now();
-        if self
-            .last_frame
-            .is_some_and(|last| now.duration_since(last) < self.frame_interval)
+        let frame_ts = frame.timestamp().map(|t| t.Duration).ok();
+
+        // Throttle frames to the configured framerate after the first frame so
+        // cursor updates and high-refresh monitors (144Hz+) do not flood the
+        // encoder queue.
+        if self.target.is_some()
+            && !should_accept_wgc_frame(
+                frame_ts,
+                self.last_frame_ts,
+                now,
+                self.last_frame,
+                self.frame_interval,
+            )
         {
             return Ok(());
         }
-        self.last_frame = Some(now);
 
         // The first frame decides the encoder resolution: WGC delivers the
         // window's real content size, whatever GetWindowRect claimed at
-        // start (a minimized target reports its iconic rect, and a normal
-        // one includes the DWM shadow frame). Once created, the MP4's
-        // dimensions are fixed, and this frame's SystemRelativeTime (a
-        // QPC-derived 100 ns tick count) becomes t=0 for the video track —
-        // and, via the gated audio sinks, for every audio track.
+        // start. Once created, the MP4's dimensions are fixed, and this frame's
+        // SystemRelativeTime becomes t=0 for video and WASAPI audio.
         if self.target.is_none() {
-            let width = even_dimension(frame.width());
-            let height = even_dimension(frame.height());
+            let arrival_qpc = crate::capture::audio::qpc_100ns().unwrap_or(0);
+            let frame0_qpc = resolve_wgc_origin_qpc(frame_ts, arrival_qpc);
+            let fw = frame.width();
+            let fh = frame.height();
+            let (width, height) = scale_output_dimensions(fw, fh, self.max_output_dims);
             log::log(&format!(
-                "WGC: first frame is {}x{}; creating encoder at {width}x{height}",
-                frame.width(),
-                frame.height()
+                "WGC: first frame is {fw}x{fh}; creating GPU NV12 encoder at {width}x{height}"
             ));
-            match VideoEncoder::new(
-                VideoSettingsBuilder::new(width, height)
-                    .sub_type(VideoSettingsSubType::H264)
-                    .bitrate(self.bitrate)
-                    .frame_rate(self.fps),
-                AudioSettingsBuilder::new()
-                    .disabled(!self.audio_enabled)
-                    .sample_rate(SAMPLE_RATE)
-                    .channel_count(CHANNELS)
-                    .bit_per_sample(16),
-                ContainerSettingsBuilder::new(),
-                &self.output,
+            let enc_config = GpuEncoderConfig {
+                output_path: self.output.to_string_lossy().into_owned(),
+                width,
+                height,
+                fps: self.fps,
+                bitrate: self.bitrate,
+                include_primary_audio: self.audio_enabled,
+                include_secondary_audio: self.separate_audio_tracks,
+            };
+            match GpuVideoEncoder::new(
+                Some((self.device.clone(), self.device_context.clone())),
+                &enc_config,
             ) {
-                Ok(encoder) => {
-                    self.target = Some((width, height));
-                    *self.encoder.lock().unwrap_or_else(|e| e.into_inner()) = Some(encoder);
-                    // Grab the still before `first_frame` is published: the
-                    // recorder's Started event (and therefore the UI's
-                    // thumbnail load) only fires after this flag flips.
-                    if let Some(path) = self.thumbnail.take() {
-                        save_wgc_thumbnail(frame, &path);
+                Ok(mut encoder) => {
+                    let info = encoder.backend_info().clone();
+                    log::log(&format!(
+                        "WGC encoder MFT: '{}' ({})",
+                        if info.friendly_name.is_empty() {
+                            "Unknown H.264 MFT"
+                        } else {
+                            &info.friendly_name
+                        },
+                        if info.is_hardware {
+                            "Hardware GPU"
+                        } else {
+                            "Software CPU fallback"
+                        }
+                    ));
+
+                    // Send frame 0 directly on GPU BEFORE publishing the audio
+                    // sink/origin and before thumbnail I/O.
+                    if let Err(e) = encoder.send_d3d_texture(frame.as_raw_texture(), fw, fh, 0) {
+                        let msg = format!("Failed to send first WGC frame to GPU encoder: {e}");
+                        log::log(&msg);
+                        *self.finalization_error.lock().unwrap() = Some(msg);
+                        capture_control.stop();
+                        return Ok(());
                     }
+
+                    let audio_sink = encoder.audio_sink();
+                    let _ = self.shared_audio_sink.set(audio_sink);
+
+                    self.target = Some((width, height));
+                    self.first_frame_ts = frame_ts;
+                    self.last_frame_ts = frame_ts;
+                    self.capture_started_at = Some(now);
+                    self.last_frame = Some(Instant::now());
+                    self.encoder = Some(encoder);
                     self.first_frame.store(true, Ordering::Release);
+                    if let Some(audio) = &self.audio {
+                        audio.set_video_origin_qpc(frame0_qpc);
+                    }
+                    if self.check_hybrid_black_frame {
+                        if let Ok(buf) = frame.buffer() {
+                            let mut scratch = Vec::new();
+                            let src = buf.as_nopadding_buffer(&mut scratch);
+                            if is_frame_all_black(src, fw, fh) {
+                                log::log(
+                                    "WGC hybrid warning: first captured frame is pure black (cross-GPU adapter mismatch). If output stays black, enable Force GDI capture or move the window to the primary GPU display.",
+                                );
+                            }
+                        }
+                    }
+                    // Grab thumbnail pixels once on Frame 0 and offload PNG I/O
+                    // to a background thread so Frame 1 is not delayed.
+                    if let Some(path) = self.thumbnail.take() {
+                        spawn_wgc_thumbnail(frame, path);
+                    }
+                    return Ok(());
                 }
                 Err(e) => {
-                    let msg = format!("Failed to create the video encoder on the first frame: {e}");
+                    let msg = format!("Failed to create the GPU video encoder on the first frame: {e}");
                     log::log(&msg);
                     *self.finalization_error.lock().unwrap() = Some(msg);
                     capture_control.stop();
@@ -282,65 +385,103 @@ impl GraphicsCaptureApiHandler for WgcCapture {
             }
         }
 
-        let (target_width, target_height) = self.target.expect("encoder created above");
-        let mut enc = self.encoder.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(encoder) = enc.as_mut() else {
-            return Ok(()); // shutting down
+        let dt_since_last = self
+            .last_frame
+            .map(|prev| now.duration_since(prev))
+            .unwrap_or(self.frame_interval);
+        let rel_ts_100ns = match (frame_ts, self.first_frame_ts) {
+            (Some(ts), Some(t0)) if ts >= t0 => ts - t0,
+            _ => (now
+                .duration_since(self.capture_started_at.unwrap_or(now))
+                .as_nanos()
+                / 100) as i64,
         };
+        self.last_frame_ts = frame_ts;
+        self.last_frame = Some(now);
 
-        if frame.width() == target_width && frame.height() == target_height {
-            encoder.send_frame(frame)?;
-        } else {
-            // Fixed-resolution policy: letterbox, never crop. The library's
-            // own mismatch path clears to black and copies only the
-            // top-left block of the frame, which would show a cropped
-            // corner of the content, so the frame is scaled to fit and
-            // centered on black here instead. Transitional frames during a
-            // restore-from-minimized land here too. The first timestamp is
-            // already fixed inside the encoder, so passing the raw
-            // SystemRelativeTime keeps these frames in step with the
-            // send_frame path.
-            if !self.letterbox_warned {
-                self.letterbox_warned = true;
-                log::log(&format!(
-                    "WGC: frame size changed to {}x{}; letterboxing into the fixed {}x{} output for the rest of the recording",
-                    frame.width(),
-                    frame.height(),
-                    target_width,
-                    target_height
-                ));
-            }
-            let mut scratch = Vec::new();
-            let frame_width = frame.width();
-            let frame_height = frame.height();
-            let buffer = frame.buffer()?;
-            let source = buffer.as_nopadding_buffer(&mut scratch);
-            let letterboxed =
-                letterbox_bgra_bytes(source, frame_width, frame_height, target_width, target_height);
-            drop(buffer);
-            let timestamp = frame.timestamp()?.Duration;
-            encoder.send_frame_buffer(&letterboxed, timestamp)?;
+        let (target_width, target_height) = self.target.expect("encoder created above");
+        let fw = frame.width();
+        let fh = frame.height();
+        if (fw != target_width || fh != target_height)
+            && !self.letterbox_warned
+            && self.max_output_dims.is_none()
+        {
+            self.letterbox_warned = true;
+            log::log(&format!(
+                "WGC: frame size changed to {fw}x{fh}; GPU VideoProcessorBlt is letterboxing into the fixed {target_width}x{target_height} output"
+            ));
         }
 
+        let work_start = Instant::now();
+        let pool_dropped = {
+            let Some(encoder) = self.encoder.as_mut() else {
+                return Ok(()); // shutting down
+            };
+            if let Err(e) = encoder.send_d3d_texture(frame.as_raw_texture(), fw, fh, rel_ts_100ns)
+            {
+                let msg = format!("WGC GPU encoder error: {e}");
+                log::log(&msg);
+                *self.finalization_error.lock().unwrap() = Some(msg);
+                capture_control.stop();
+                return Ok(());
+            }
+            encoder.dropped_pool_frames()
+        };
+
+        let new_fps = self
+            .adaptive
+            .record_frame(work_start.elapsed(), false, dt_since_last);
+        self.dropped_frames.store(
+            self.adaptive.dropped_frames().saturating_add(pool_dropped),
+            Ordering::Relaxed,
+        );
+        if let Some(fps) = new_fps {
+            self.frame_interval = self.adaptive.frame_interval();
+            self.active_fps.store(fps, Ordering::Relaxed);
+            log::log(&format!(
+                "Adaptive quality: stepped WGC target framerate down to {fps} FPS after sustained frame overruns"
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn on_closed(&mut self) -> Result<(), Self::Error> {
+        // The WGC capture item was destroyed (window closed, monitor
+        // disconnected, or GPU reset) while recording was still running.
+        // Trigger a graceful stop: set the stop flag so the recorder loop
+        // exits, and record the reason so the UI can explain the automatic
+        // stop instead of showing a generic "Recording stopped" message.
+        log::log("WGC: capture item closed mid-recording; stopping session.");
+        self.stop.store(true, Ordering::Release);
+        // Encode the reason in `finalization_error` so the recorder worker
+        // surfaces it to the UI via `SessionStatus::Idle { last_error }`.
+        // This mirrors the pattern used for encoder/disk errors above.
+        let mut err = self.finalization_error.lock().unwrap();
+        if err.is_none() {
+            *err = Some(
+                "Recording stopped: the captured window or display was closed.".to_owned(),
+            );
+        }
         Ok(())
     }
 }
 
 impl Drop for WgcCapture {
     fn drop(&mut self) {
-        log::log("WGC: capture handler dropping; stopping audio and finalizing encoder...");
+        log::log("WGC: capture handler dropping; stopping audio and finalizing MP4...");
         if let Some(mut audio) = self.audio.take() {
             if let Err(e) = audio.stop_and_join() {
                 log::log(&format!("WGC audio stop error: {e}"));
             }
         }
-        if let Some(encoder) = self.encoder.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        if let Some(mut encoder) = self.encoder.take() {
             if let Err(e) = encoder.finish() {
                 let err_msg = format!("Failed to finalize WGC MP4: {e}");
                 log::log(&err_msg);
                 *self.finalization_error.lock().unwrap() = Some(err_msg);
             } else {
-                log::log("WGC: MP4 finalized cleanly with audio.");
+                log::log("WGC: MP4 finalized cleanly with GPU encoder.");
             }
         } else {
             log::log("WGC: no video frame ever arrived; nothing was written to disk.");
@@ -394,7 +535,9 @@ impl GdiCapture {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
                 biWidth: width as i32,
-                biHeight: height as i32, // Positive height = bottom-up DIB, matching send_frame_buffer's expected layout
+                // Negative height = top-down DIB so UpdateSubresource uploads straight
+                // to the GPU VideoProcessor without per-frame CPU row flipping.
+                biHeight: -(height as i32),
                 biPlanes: 1,
                 biBitCount: 32,
                 biCompression: BI_RGB.0,
@@ -511,89 +654,21 @@ impl Drop for GdiCapture {
 }
 
 // ---------------------------------------------------------------------------
-// Active Recording Handle & Multi-track Audio Muxer
+// Active Recording Handle
 // ---------------------------------------------------------------------------
-
-fn mux_separate_audio_tracks(
-    temp_video: &Path,
-    mic_pcm: &Path,
-    final_output: &Path,
-) -> Result<(), String> {
-    log::log(&format!(
-        "ffmpeg: muxing multi-track audio into {}",
-        final_output.display()
-    ));
-
-    #[cfg(windows)]
-    use std::os::windows::process::CommandExt;
-
-    let mut cmd = std::process::Command::new("ffmpeg");
-    cmd.args([
-        "-y",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-i",
-        temp_video.to_str().unwrap(),
-        "-f",
-        "s16le",
-        "-ar",
-        "48000",
-        "-ac",
-        "2",
-        "-i",
-        mic_pcm.to_str().unwrap(),
-        "-map",
-        "0:v:0",
-        "-map",
-        "0:a:0",
-        "-map",
-        "1:a:0",
-        "-metadata:s:a:0",
-        "title=Desktop Audio",
-        "-metadata:s:a:1",
-        "title=Microphone",
-        "-c:v",
-        "copy",
-        "-c:a:0",
-        "copy",
-        "-c:a:1",
-        "aac",
-        "-b:a:1",
-        "192k",
-        final_output.to_str().unwrap(),
-    ]);
-
-    #[cfg(windows)]
-    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW on Windows
-
-    let output = cmd
-        .output()
-        .map_err(|e| format!("Failed to spawn ffmpeg: {e}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("ffmpeg failed: {stderr}"));
-    }
-
-    let _ = std::fs::remove_file(temp_video);
-    let _ = std::fs::remove_file(mic_pcm);
-    log::log("ffmpeg multi-track mux completed cleanly.");
-    Ok(())
-}
 
 /// A running capture session. Call [`ActiveRecording::stop`] to finalize.
 pub struct ActiveRecording {
     stop_signal: Arc<AtomicBool>,
     output_path: PathBuf,
-    temp_video_path: Option<PathBuf>,
-    mic_pcm_path: Option<PathBuf>,
     worker: Option<thread::JoinHandle<()>>,
     finalization_error: Arc<Mutex<Option<String>>>,
     /// Set once the pipeline's first video frame arrived. `false` means the
     /// session never produced anything (a minimized target that was never
     /// restored, for instance) and stopping it must leave no file behind.
     first_frame: Arc<AtomicBool>,
+    dropped_frames: Arc<AtomicU64>,
+    active_fps: Arc<AtomicU32>,
 }
 
 impl ActiveRecording {
@@ -602,8 +677,17 @@ impl ActiveRecording {
         self.first_frame.load(Ordering::Acquire)
     }
 
-    /// Stops the capture, finalizes the encoder, and (for separate-track
-    /// recordings) muxes the mic track into the final file. Returns the final
+    /// Number of dropped/overrun video frames observed during the session.
+    pub fn dropped_frames(&self) -> u64 {
+        self.dropped_frames.load(Ordering::Relaxed)
+    }
+
+    /// Current effective target framerate (may step down under adaptive quality).
+    pub fn active_fps(&self) -> u32 {
+        self.active_fps.load(Ordering::Relaxed)
+    }
+
+    /// Stops the capture and finalizes the MP4 output. Returns the final
     /// output path, or the finalization error.
     pub fn stop(mut self) -> Result<PathBuf, String> {
         log::log("ActiveRecording: stop requested.");
@@ -618,31 +702,11 @@ impl ActiveRecording {
             return Err(e);
         }
 
-        // Cancelled before the first frame: the (deferred) encoder never
-        // created the video file and the gated audio sinks never created the
-        // mic file, so there is nothing to finalize or mux. Clean any stray
-        // staging files and report success — cancelling is not an error.
+        // Cancelled before the first frame: ensure no empty file remains behind.
         if !self.first_frame_arrived() {
             log::log("ActiveRecording: stopped before the first frame; discarding the session with no output file.");
-            if let Some(temp) = &self.temp_video_path {
-                let _ = std::fs::remove_file(temp);
-            }
-            if let Some(mic) = &self.mic_pcm_path {
-                let _ = std::fs::remove_file(mic);
-            }
+            let _ = std::fs::remove_file(&self.output_path);
             return Ok(self.output_path.clone());
-        }
-
-        if let (Some(temp_video), Some(mic_pcm)) =
-            (self.temp_video_path.take(), self.mic_pcm_path.take())
-        {
-            if let Err(e) = mux_separate_audio_tracks(&temp_video, &mic_pcm, &self.output_path) {
-                log::log(&format!(
-                    "Multi-track mux error: {e}; falling back to single-track file"
-                ));
-                let _ = std::fs::rename(&temp_video, &self.output_path);
-                let _ = std::fs::remove_file(&mic_pcm);
-            }
         }
 
         Ok(self.output_path.clone())
@@ -653,13 +717,10 @@ impl ActiveRecording {
         &self.output_path
     }
 
-    /// The file the encoder is writing *right now*. With separate audio tracks
-    /// this is the `<name>.temp.mp4` staging file, which is what grows during
-    /// the session; the final output only exists after the mux in
-    /// [`ActiveRecording::stop`]. The recorder samples this path for the size,
-    /// growth-rate and disk-headroom readouts.
+    /// The file currently being written to disk. Multi-track AAC streams are
+    /// written directly into `output_path` by `IMFSinkWriter`.
     pub fn active_file_path(&self) -> &PathBuf {
-        self.temp_video_path.as_ref().unwrap_or(&self.output_path)
+        &self.output_path
     }
 }
 
@@ -688,6 +749,7 @@ enum CaptureSource {
 
 /// Rounds down to an even pixel count (H.264 requires even dimensions);
 /// clamps to at least 2.
+#[cfg(test)]
 fn even_dimension(value: u32) -> u32 {
     value.max(2) & !1
 }
@@ -761,6 +823,7 @@ impl CaptureSource {
 /// monitor capture.
 pub fn start_recording(
     config: &AppConfig,
+    hardware: &HardwareProfile,
     output_path: PathBuf,
     stop_signal: Arc<AtomicBool>,
     mic_muted: &Arc<AtomicBool>,
@@ -771,24 +834,22 @@ pub fn start_recording(
     let force_gdi = config.force_gdi || env_force_gdi;
 
     log::log(&format!(
-        "start_recording: output = {}, mic = {}, system_audio = {}, separate_audio = {}, force_gdi = {}",
+        "start_recording: output = {}, preset = {:?}, encoder = {}, mic = {}, system_audio = {}, separate_audio = {}, force_gdi = {}",
         output_path.display(),
+        config.preset,
+        hardware.encoder_brand_label(),
         config.microphone,
         config.system_audio,
         config.separate_audio_tracks,
         force_gdi
     ));
 
-    let (primary_output, temp_video_path, mic_pcm_path) =
-        if config.microphone && config.separate_audio_tracks {
-            (
-                output_path.with_extension("temp.mp4"),
-                Some(output_path.with_extension("temp.mp4")),
-                Some(output_path.with_extension("mic.pcm")),
-            )
-        } else {
-            (output_path.clone(), None, None)
-        };
+    let hybrid_match = hardware.match_target(&config.capture_target);
+    if let Some(warn) = hybrid_match.warning() {
+        log::log(&warn);
+    }
+
+    let separate_audio_tracks = config.microphone && config.separate_audio_tracks;
 
     // Per-session still for the Recording view. Written from the first frame
     // in either pipeline; failure is logged once and never fails the session.
@@ -818,14 +879,33 @@ pub fn start_recording(
     };
 
     if let Ok(_) = wgc_probe {
-        log::log("Windows Graphics Capture is available; starting WGC pipeline with audio...");
+        let wgc_video = resolve_video_settings(config, hardware.has_hardware_encoder, false);
+        log::log(&format!(
+            "Windows Graphics Capture is available; starting WGC GPU pipeline ({} FPS, {} Mbps, lower_prio={})...",
+            wgc_video.fps,
+            wgc_video.bitrate_bps / 1_000_000,
+            wgc_video.lower_thread_priority
+        ));
 
         let finalization_error = Arc::new(Mutex::new(None));
         let first_frame = Arc::new(AtomicBool::new(false));
+        let dropped_frames = Arc::new(AtomicU64::new(0));
+        let active_fps = Arc::new(AtomicU32::new(wgc_video.fps));
         let cursor = if config.show_cursor {
             CursorCaptureSettings::WithCursor
         } else {
             CursorCaptureSettings::WithoutCursor
+        };
+
+        // Tell WGC not to deliver updates much faster than the recording FPS,
+        // avoiding cursor-move bursts when `WithCursor` is enabled. 85% leaves
+        // headroom so 30 fps does not miss 60 Hz vsyncs.
+        let min_update = if GraphicsCaptureApi::is_minimum_update_interval_supported().unwrap_or(false) {
+            MinimumUpdateIntervalSettings::Custom(Duration::from_secs_f64(
+                0.85 / wgc_video.fps.max(1) as f64,
+            ))
+        } else {
+            MinimumUpdateIntervalSettings::Default
         };
 
         // `Settings` is generic over the capture item type, so each target
@@ -834,22 +914,27 @@ pub fn start_recording(
         let started = match &source {
             CaptureSource::Monitor { monitor, .. } => {
                 let flags = WgcFlags {
-                    output: primary_output.clone(),
-                    fps: config.fps.max(1),
-                    bitrate: config.bitrate_mbps.max(1) * 1_000_000,
+                    output: output_path.clone(),
+                    fps: wgc_video.fps,
+                    bitrate: wgc_video.bitrate_bps,
+                    max_output_dims: wgc_video.max_output_dims,
+                    lower_thread_priority: wgc_video.lower_thread_priority,
+                    check_hybrid_black_frame: hybrid_match.cross_adapter,
+                    separate_audio_tracks,
                     stop: stop_signal.clone(),
                     audio: start_audio_pipeline(config, &stop_signal, "WGC", mic_muted),
-                    mic_pcm_path: mic_pcm_path.clone(),
                     finalization_error: finalization_error.clone(),
                     thumbnail: thumbnail.clone(),
                     first_frame: first_frame.clone(),
+                    dropped_frames: dropped_frames.clone(),
+                    active_fps: active_fps.clone(),
                 };
                 let settings = Settings::new(
                     *monitor,
                     cursor,
                     DrawBorderSettings::WithoutBorder,
                     SecondaryWindowSettings::Default,
-                    MinimumUpdateIntervalSettings::Default,
+                    min_update,
                     DirtyRegionSettings::Default,
                     ColorFormat::Bgra8,
                     flags,
@@ -858,22 +943,27 @@ pub fn start_recording(
             }
             CaptureSource::Window { window } => {
                 let flags = WgcFlags {
-                    output: primary_output.clone(),
-                    fps: config.fps.max(1),
-                    bitrate: config.bitrate_mbps.max(1) * 1_000_000,
+                    output: output_path.clone(),
+                    fps: wgc_video.fps,
+                    bitrate: wgc_video.bitrate_bps,
+                    max_output_dims: wgc_video.max_output_dims,
+                    lower_thread_priority: wgc_video.lower_thread_priority,
+                    check_hybrid_black_frame: hybrid_match.cross_adapter,
+                    separate_audio_tracks,
                     stop: stop_signal.clone(),
                     audio: start_audio_pipeline(config, &stop_signal, "WGC", mic_muted),
-                    mic_pcm_path: mic_pcm_path.clone(),
                     finalization_error: finalization_error.clone(),
                     thumbnail: thumbnail.clone(),
                     first_frame: first_frame.clone(),
+                    dropped_frames: dropped_frames.clone(),
+                    active_fps: active_fps.clone(),
                 };
                 let settings = Settings::new(
                     *window,
                     cursor,
                     DrawBorderSettings::WithoutBorder,
                     SecondaryWindowSettings::Default,
-                    MinimumUpdateIntervalSettings::Default,
+                    min_update,
                     DirtyRegionSettings::Default,
                     ColorFormat::Bgra8,
                     flags,
@@ -905,11 +995,11 @@ pub fn start_recording(
                 return Ok(ActiveRecording {
                     stop_signal,
                     output_path,
-                    temp_video_path,
-                    mic_pcm_path,
                     worker: Some(worker),
                     finalization_error,
                     first_frame,
+                    dropped_frames,
+                    active_fps,
                 });
             }
             Err(e) => {
@@ -944,53 +1034,79 @@ pub fn start_recording(
         );
     };
 
-    log::log("Starting GDI capture pipeline with WASAPI audio...");
+    let gdi_video = resolve_video_settings(config, hardware.has_hardware_encoder, true);
+    let (out_width, out_height) =
+        scale_output_dimensions(width, height, gdi_video.max_output_dims);
+    log::log(&format!(
+        "Starting GDI + GPU NV12 capture pipeline ({out_width}x{out_height} @ {} FPS, {} Mbps, lower_prio={})...",
+        gdi_video.fps,
+        gdi_video.bitrate_bps / 1_000_000,
+        gdi_video.lower_thread_priority
+    ));
 
-    let fps = config.fps.clamp(1, 30); // GDI compatibility mode caps at 30 FPS
-    let bitrate = 6_000_000u32; // 6 Mbps for GDI compatibility
+    let fps = gdi_video.fps;
+    let bitrate = gdi_video.bitrate_bps;
 
     let audio_pipeline = start_audio_pipeline(config, &stop_signal, "GDI", mic_muted);
-
     let audio_enabled = audio_pipeline.is_some();
-    let encoder = VideoEncoder::new(
-        VideoSettingsBuilder::new(width, height)
-            .sub_type(VideoSettingsSubType::H264)
-            .bitrate(bitrate)
-            .frame_rate(fps),
-        AudioSettingsBuilder::new()
-            .disabled(!audio_enabled)
-            .sample_rate(SAMPLE_RATE)
-            .channel_count(CHANNELS)
-            .bit_per_sample(16),
-        ContainerSettingsBuilder::new(),
-        &primary_output,
-    )
-    .map_err(|e| format!("VideoEncoder creation failed in GDI mode: {e}"))?;
+    let gdi_separate_tracks = audio_enabled && separate_audio_tracks;
 
-    let shared_encoder = Arc::new(Mutex::new(Some(encoder)));
+    let d3d_dev = create_d3d11_device_for_monitor(hmonitor)?;
+    let enc_config = GpuEncoderConfig {
+        output_path: output_path.to_string_lossy().into_owned(),
+        width: out_width,
+        height: out_height,
+        fps,
+        bitrate,
+        include_primary_audio: audio_enabled,
+        include_secondary_audio: gdi_separate_tracks,
+    };
+    let mut gdi_encoder = GpuVideoEncoder::new(Some(d3d_dev), &enc_config)
+        .map_err(|e| format!("GPU encoder creation failed in GDI mode: {e}"))?;
+    let info = gdi_encoder.backend_info().clone();
+    log::log(&format!(
+        "GDI encoder MFT: '{}' ({})",
+        if info.friendly_name.is_empty() {
+            "Unknown H.264 MFT"
+        } else {
+            &info.friendly_name
+        },
+        if info.is_hardware {
+            "Hardware GPU"
+        } else {
+            "Software CPU fallback"
+        }
+    ));
 
-    // Begin routing audio samples into the encoder (and optional mic file)
+    let audio_sink = gdi_encoder.audio_sink();
+    let first_frame = Arc::new(AtomicBool::new(false));
+    let dropped_frames = Arc::new(AtomicU64::new(0));
+    let active_fps = Arc::new(AtomicU32::new(fps));
+
+    // Begin routing audio samples directly into IMFSinkWriter streams,
+    // gated on `first_frame` so audio t=0 aligns with the first GDI frame.
     let mut audio = audio_pipeline;
     if let Some(ref mut audio_pipe) = audio {
-        let audio_encoder = shared_encoder.clone();
+        let primary_audio = Arc::clone(&audio_sink);
+        let video_started = first_frame.clone();
         let primary_sink = move |data: &[u8]| {
-            audio_encoder
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_mut()
-                .ok_or_else(|| "Encoder already finalized".to_string())?
-                .send_audio_buffer(data, 0)
-                .map_err(|e| e.to_string())
+            if !video_started.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            primary_audio.send_primary(data);
+            Ok(())
         };
 
         let secondary_sink: Option<Box<dyn FnMut(&[u8]) -> Result<(), String> + Send>> =
-            if let Some(ref mic_path) = mic_pcm_path {
-                let mut file = std::fs::File::create(mic_path)
-                    .map_err(|e| format!("Failed to create mic pcm file: {e}"))?;
+            if gdi_separate_tracks {
+                let secondary_audio = Arc::clone(&audio_sink);
+                let video_started = first_frame.clone();
                 Some(Box::new(move |data: &[u8]| {
-                    use std::io::Write;
-                    file.write_all(data)
-                        .map_err(|e| format!("Mic write error: {e}"))
+                    if !video_started.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    secondary_audio.send_secondary(data);
+                    Ok(())
                 }))
             } else {
                 None
@@ -1000,8 +1116,7 @@ pub fn start_recording(
             log::log(&format!("Failed to begin audio sink in GDI mode: {e}"));
         } else {
             log::log(&format!(
-                "WASAPI audio sink actively connected to VideoEncoder in GDI mode (separate_tracks={}).",
-                mic_pcm_path.is_some()
+                "WASAPI audio sink actively connected to IMFSinkWriter in GDI mode (separate_tracks={gdi_separate_tracks})."
             ));
         }
     }
@@ -1009,13 +1124,17 @@ pub fn start_recording(
     let stop_for_worker = stop_signal.clone();
     let final_err_for_worker = Arc::new(Mutex::new(None));
     let finalization_error = Arc::clone(&final_err_for_worker);
-    let gdi_encoder = shared_encoder.clone();
     let show_cursor = config.show_cursor;
     let thumbnail_for_gdi = thumbnail;
+    let first_frame_for_gdi = first_frame.clone();
+    let dropped_for_gdi = dropped_frames.clone();
+    let active_fps_for_gdi = active_fps.clone();
+    let lower_prio = gdi_video.lower_thread_priority;
 
     let worker = thread::Builder::new()
         .name("featherweight-gdi-worker".into())
         .spawn(move || {
+            apply_low_impact_thread_priority(lower_prio);
             let mut thumbnail_pending = thumbnail_for_gdi;
             let mut gdi_capture = match GdiCapture::new(
                 hmonitor,
@@ -1031,35 +1150,77 @@ pub fn start_recording(
                 }
             };
 
-            let started_at = Instant::now();
-            let frame_interval = Duration::from_secs_f64(1.0 / fps.max(1) as f64);
-            let mut next_frame = started_at;
+            let mut adaptive = AdaptiveQuality::new(fps);
+            let mut frame_interval = adaptive.frame_interval();
+            let mut started_at: Option<Instant> = None;
+            let mut last_grab: Option<Instant> = None;
+            let mut next_frame = Instant::now();
+            let high_res_sleep = HighResTimer::new();
 
             log::log("GDI worker loop entered.");
 
             while !stop_for_worker.load(Ordering::Acquire) {
                 let now = Instant::now();
                 if now < next_frame {
-                    thread::sleep((next_frame - now).min(Duration::from_millis(5)));
+                    high_res_sleep.sleep((next_frame - now).min(Duration::from_millis(5)));
                     continue;
                 }
 
+                let work_start = Instant::now();
                 match gdi_capture.grab() {
                     Ok(buffer) => {
-                        // The first successful grab becomes the session's
-                        // thumbnail still; the DIB is bottom-up, which the
-                        // save helper accounts for.
-                        if let Some(path) = thumbnail_pending.take() {
-                            save_gdi_thumbnail(buffer, width, height, &path);
+                        let grab_instant = Instant::now();
+                        let grab_qpc = crate::capture::audio::qpc_100ns().unwrap_or(0);
+                        let is_first = started_at.is_none();
+                        let started = *started_at.get_or_insert(grab_instant);
+                        let timestamp = (grab_instant.duration_since(started).as_nanos() / 100) as i64;
+                        let dt_since_last = last_grab
+                            .map(|prev| grab_instant.duration_since(prev))
+                            .unwrap_or(frame_interval);
+                        last_grab = Some(grab_instant);
+
+                        let thumb_job = is_first.then(|| thumbnail_pending.take()).flatten();
+                        if let Some(path) = thumb_job {
+                            spawn_gdi_thumbnail(buffer, width, height, path);
                         }
-                        let timestamp = (started_at.elapsed().as_nanos() / 100) as i64;
-                        let mut enc_guard = gdi_encoder.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(enc) = enc_guard.as_mut() {
-                            if let Err(e) = enc.send_frame_buffer(buffer, timestamp) {
-                                log::log(&format!("GDI encoder error sending frame: {e}"));
-                                *final_err_for_worker.lock().unwrap() = Some(e.to_string());
-                                break;
+
+                        if let Err(e) = gdi_encoder.send_bgra_top_down(buffer, width, height, timestamp) {
+                            log::log(&format!("GDI GPU encoder error sending frame: {e}"));
+                            *final_err_for_worker.lock().unwrap() = Some(e);
+                            break;
+                        }
+
+                        if is_first {
+                            first_frame_for_gdi.store(true, Ordering::Release);
+                            if let Some(ref audio_pipe) = audio {
+                                audio_pipe.set_video_origin_qpc(grab_qpc);
                             }
+                        } else {
+                            next_frame += frame_interval;
+                            let after_work = Instant::now();
+                            let slot_overrun = next_frame < after_work;
+                            if slot_overrun {
+                                next_frame = after_work + frame_interval;
+                            }
+                            let new_fps = adaptive.record_frame(
+                                work_start.elapsed(),
+                                slot_overrun,
+                                dt_since_last,
+                            );
+                            dropped_for_gdi.store(
+                                adaptive
+                                    .dropped_frames()
+                                    .saturating_add(gdi_encoder.dropped_pool_frames()),
+                                Ordering::Relaxed,
+                            );
+                            if let Some(next_fps) = new_fps {
+                                frame_interval = adaptive.frame_interval();
+                                active_fps_for_gdi.store(next_fps, Ordering::Relaxed);
+                                log::log(&format!(
+                                    "Adaptive quality: stepped GDI target framerate down to {next_fps} FPS after sustained frame overruns"
+                                ));
+                            }
+                            continue;
                         }
                     }
                     Err(e) => {
@@ -1070,8 +1231,9 @@ pub fn start_recording(
                 }
 
                 next_frame += frame_interval;
-                if next_frame < Instant::now() {
-                    next_frame = Instant::now() + frame_interval;
+                let now = Instant::now();
+                if next_frame < now {
+                    next_frame = now + frame_interval;
                 }
             }
 
@@ -1082,14 +1244,12 @@ pub fn start_recording(
                 }
             }
 
-            if let Some(enc) = gdi_encoder.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                if let Err(e) = enc.finish() {
-                    let err_msg = format!("GDI finish error: {e}");
-                    log::log(&err_msg);
-                    *final_err_for_worker.lock().unwrap() = Some(err_msg);
-                } else {
-                    log::log("GDI MP4 finalized successfully with audio.");
-                }
+            if let Err(e) = gdi_encoder.finish() {
+                let err_msg = format!("GDI finish error: {e}");
+                log::log(&err_msg);
+                *final_err_for_worker.lock().unwrap() = Some(err_msg);
+            } else {
+                log::log("GDI MP4 finalized cleanly with GPU encoder.");
             }
         })
         .map_err(|e| format!("Failed to spawn GDI worker: {e}"))?;
@@ -1097,12 +1257,11 @@ pub fn start_recording(
     Ok(ActiveRecording {
         stop_signal,
         output_path,
-        temp_video_path,
-        mic_pcm_path,
         worker: Some(worker),
         finalization_error,
-        // Monitors always deliver frames; no waiting state exists here.
-        first_frame: Arc::new(AtomicBool::new(true)),
+        first_frame,
+        dropped_frames,
+        active_fps,
     })
 }
 
@@ -1196,44 +1355,98 @@ pub(crate) fn clear_first_frame_thumbnail() {
     }
 }
 
-/// Writes the first WGC frame as a downscaled PNG thumbnail. Failure is
-/// logged once and never fails the session.
-///
-/// Runs on the capture thread before `first_frame` is published, so the file
-/// is on disk by the time the recorder's `Started` event reaches the UI.
-fn save_wgc_thumbnail(frame: &mut Frame, path: &Path) {
-    let saved = || -> Option<()> {
+/// High-resolution waitable timer so GDI frame pacing is not quantized to
+/// Windows' default 15.6 ms system timer tick. Falls back to `thread::sleep`.
+struct HighResTimer(Option<HANDLE>);
+
+impl HighResTimer {
+    fn new() -> Self {
+        let handle = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                None,
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ALL_ACCESS.0,
+            )
+        }
+        .ok();
+        Self(handle)
+    }
+
+    fn sleep(&self, dur: Duration) {
+        if dur.is_zero() {
+            return;
+        }
+        if let Some(handle) = self.0 {
+            // Negative relative time in 100 ns intervals.
+            let due_100ns = -((dur.as_nanos() / 100).max(1) as i64);
+            let ok = unsafe { SetWaitableTimer(handle, &due_100ns, 0, None, None, false) }.is_ok();
+            if ok {
+                unsafe {
+                    WaitForSingleObject(handle, INFINITE);
+                }
+                return;
+            }
+        }
+        thread::sleep(dur);
+    }
+}
+
+impl Drop for HighResTimer {
+    fn drop(&mut self) {
+        if let Some(handle) = self.0.take() {
+            let _ = unsafe { CloseHandle(handle) };
+        }
+    }
+}
+
+/// Captures the downscaled first WGC frame on the capture thread and writes
+/// the PNG thumbnail on a background thread so Frame 1 is not delayed.
+fn spawn_wgc_thumbnail(frame: &mut Frame, path: PathBuf) {
+    let prepared = (|| -> Option<(Vec<u8>, u32, u32, u32, u32)> {
         let width = frame.width();
         let height = frame.height();
         let mut scratch = Vec::new();
         let buffer = frame.buffer().ok()?;
         let source = buffer.as_nopadding_buffer(&mut scratch);
         let (rgba, out_w, out_h) = downscale_bgra_to_rgba(source, width, height, false);
-        write_png_file(path, &rgba, out_w, out_h, Some((width, height))).ok()
-    }();
-    match saved {
-        Some(()) => log::log(&format!(
-            "First-frame thumbnail written to {}",
-            path.display()
-        )),
-        None => log::log("First-frame thumbnail could not be written (non-fatal)"),
-    }
+        Some((rgba, out_w, out_h, width, height))
+    })();
+    let Some((rgba, out_w, out_h, width, height)) = prepared else {
+        log::log("First-frame thumbnail could not be written (non-fatal)");
+        return;
+    };
+    spawn_thumbnail_write(rgba, out_w, out_h, width, height, path);
 }
 
-/// Writes the GDI fallback's first successful grab as a downscaled PNG
-/// thumbnail. The GDI DIB is bottom-up, which [`downscale_bgra_to_rgba`]
-/// accounts for via its `bottom_up` flag.
-fn save_gdi_thumbnail(buffer: &[u8], width: u32, height: u32, path: &Path) {
-    let (rgba, out_w, out_h) = downscale_bgra_to_rgba(buffer, width, height, true);
-    match write_png_file(path, &rgba, out_w, out_h, Some((width, height))) {
-        Ok(()) => log::log(&format!(
-            "First-frame thumbnail written to {}",
-            path.display()
-        )),
-        Err(e) => log::log(&format!(
-            "First-frame thumbnail could not be written (non-fatal): {e}"
-        )),
-    }
+/// Downscales the first GDI grab and writes the PNG thumbnail on a background
+/// thread so Frame 1 is not delayed.
+fn spawn_gdi_thumbnail(buffer: &[u8], width: u32, height: u32, path: PathBuf) {
+    let (rgba, out_w, out_h) = downscale_bgra_to_rgba(buffer, width, height, false);
+    spawn_thumbnail_write(rgba, out_w, out_h, width, height, path);
+}
+
+fn spawn_thumbnail_write(
+    rgba: Vec<u8>,
+    out_w: u32,
+    out_h: u32,
+    src_w: u32,
+    src_h: u32,
+    path: PathBuf,
+) {
+    let _ = thread::Builder::new()
+        .name("thumbnail-writer".into())
+        .spawn(move || {
+            match write_png_file(&path, &rgba, out_w, out_h, Some((src_w, src_h))) {
+                Ok(()) => log::log(&format!(
+                    "First-frame thumbnail written to {}",
+                    path.display()
+                )),
+                Err(e) => log::log(&format!(
+                    "First-frame thumbnail could not be written (non-fatal): {e}"
+                )),
+            }
+        });
 }
 
 /// The downscaled thumbnail dimensions for a source size: fits within the
@@ -1350,55 +1563,6 @@ fn source_resolution_from_png(bytes: &[u8]) -> Option<(u32, u32)> {
     Some((width.trim().parse().ok()?, height.trim().parse().ok()?))
 }
 
-// ---------------------------------------------------------------------------
-// Fixed-resolution letterboxing
-// ---------------------------------------------------------------------------
-
-/// Computes the centered content rectangle that fits `src_w x src_h` inside
-/// `dst_w x dst_h` preserving aspect ratio. Returns `(x, y, w, h)` in
-/// destination pixels.
-fn letterbox_rect(src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> (u32, u32, u32, u32) {
-    let scale = (dst_w as f64 / src_w as f64).min(dst_h as f64 / src_h as f64);
-    let w = ((src_w as f64 * scale).floor() as u32).max(1);
-    let h = ((src_h as f64 * scale).floor() as u32).max(1);
-    ((dst_w - w) / 2, (dst_h - h) / 2, w, h)
-}
-
-/// Scales `src` (tightly packed, top-down BGRA, `src_w x src_h`) to fit
-/// `dst_w x dst_h`, centers it on opaque black, and returns the result as a
-/// bottom-up BGRA buffer — the layout [`VideoEncoder::send_frame_buffer`]
-/// expects.
-///
-/// Runs only on frames whose size differs from the fixed encoder target
-/// (mid-recording resizes, transitional restore-from-minimized frames), so
-/// the per-pixel nearest-neighbour sampling cost is confined to those.
-fn letterbox_bgra_bytes(
-    src: &[u8],
-    src_w: u32,
-    src_h: u32,
-    dst_w: u32,
-    dst_h: u32,
-) -> Vec<u8> {
-    let mut dst = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
-    for pixel in dst.chunks_exact_mut(4) {
-        pixel.copy_from_slice(&[0, 0, 0, 255]);
-    }
-    let (origin_x, origin_y, content_w, content_h) = letterbox_rect(src_w, src_h, dst_w, dst_h);
-    for row in 0..content_h {
-        let src_y = (row as u64 * src_h as u64 / content_h as u64) as usize;
-        // Output is bottom-up: a destination row counted from the top maps
-        // to the mirrored row index in the returned buffer.
-        let dst_row = (dst_h - 1 - (origin_y + row)) as usize;
-        for col in 0..content_w {
-            let src_x = (col as u64 * src_w as u64 / content_w as u64) as usize;
-            let s = (src_y * src_w as usize + src_x) * 4;
-            let d = (dst_row * dst_w as usize + (origin_x + col) as usize) * 4;
-            dst[d..d + 4].copy_from_slice(&src[s..s + 4]);
-        }
-    }
-    dst
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1409,70 +1573,6 @@ mod tests {
         assert_eq!(even_dimension(1081), 1080);
         assert_eq!(even_dimension(1), 2);
         assert_eq!(even_dimension(0), 2);
-    }
-
-    #[test]
-    fn matching_aspect_content_fills_target() {
-        assert_eq!(letterbox_rect(1920, 1080, 1280, 720), (0, 0, 1280, 720));
-    }
-
-    #[test]
-    fn wider_source_gets_side_bars() {
-        // 2:1 source into a 1:1 target: content is full height, centered.
-        assert_eq!(letterbox_rect(200, 100, 100, 100), (0, 25, 100, 50));
-    }
-
-    #[test]
-    fn taller_source_gets_top_bottom_bars() {
-        assert_eq!(letterbox_rect(100, 200, 100, 100), (25, 0, 50, 100));
-    }
-
-    #[test]
-    fn letterboxed_pixels_are_scaled_flipped_and_centered() {
-        // 2x2 source, four distinct colours, into a 4x2 target: scale = 1,
-        // content 2x2 centered at x=1 — one black bar left and right. The
-        // output is bottom-up, so the source's top row appears in the
-        // output's bottom row.
-        let src: Vec<u8> = [
-            220, 0, 0, 255, // top row, left: red
-            0, 220, 0, 255, // top row, right: green
-            0, 0, 220, 255, // bottom row, left: blue
-            220, 220, 0, 255, // bottom row, right: yellow
-        ]
-        .to_vec();
-        let dst = letterbox_bgra_bytes(&src, 2, 2, 4, 2);
-        let px = |x: usize, y_from_top: usize| {
-            let row = 1 - y_from_top;
-            &dst[(row * 4 + x) * 4..(row * 4 + x) * 4 + 4]
-        };
-        assert_eq!(px(0, 0), &[0, 0, 0, 255]);
-        assert_eq!(px(3, 0), &[0, 0, 0, 255]);
-        assert_eq!(px(0, 1), &[0, 0, 0, 255]);
-        assert_eq!(px(3, 1), &[0, 0, 0, 255]);
-        // Top image row (y_from_top=0) = source top row (red, green); the
-        // bottom-up output puts it in the buffer's last row.
-        assert_eq!(px(1, 0), &[220, 0, 0, 255]);
-        assert_eq!(px(2, 0), &[0, 220, 0, 255]);
-        // Bottom image row (y_from_top=1) = source bottom row (blue, yellow).
-        assert_eq!(px(1, 1), &[0, 0, 220, 255]);
-        assert_eq!(px(2, 1), &[220, 220, 0, 255]);
-    }
-
-    #[test]
-    fn letterbox_bars_are_opaque_black() {
-        // 1x1 red source into 4x2: scale = 2, content 2x2 centered at x=1.
-        let src = [255u8, 0, 0, 255];
-        let dst = letterbox_bgra_bytes(&src, 1, 1, 4, 2);
-        let px = |x: usize, y_from_top: usize| {
-            let row = 1 - y_from_top;
-            &dst[(row * 4 + x) * 4..(row * 4 + x) * 4 + 4]
-        };
-        for y in 0..2 {
-            assert_eq!(px(0, y), &[0, 0, 0, 255]);
-            assert_eq!(px(3, y), &[0, 0, 0, 255]);
-            assert_eq!(px(1, y), &[255, 0, 0, 255]);
-            assert_eq!(px(2, y), &[255, 0, 0, 255]);
-        }
     }
 
     #[test]
@@ -1537,5 +1637,30 @@ mod tests {
         // No chunk recorded → nothing to read back.
         let plain = encode_png_rgba(&rgba, 1, 1, None).expect("encode");
         assert_eq!(source_resolution_from_png(&plain), None);
+    }
+
+    #[test]
+    fn resolve_wgc_origin_prefers_frame_ts_in_same_epoch() {
+        assert_eq!(resolve_wgc_origin_qpc(Some(100_000_000), 100_100_000), 100_000_000);
+        // Far-off or invalid timestamps fall back to arrival QPC.
+        assert_eq!(resolve_wgc_origin_qpc(Some(1_000), 100_100_000), 100_100_000);
+        assert_eq!(resolve_wgc_origin_qpc(Some(-5), 100_100_000), 100_100_000);
+        assert_eq!(resolve_wgc_origin_qpc(None, 100_100_000), 100_100_000);
+    }
+
+    #[test]
+    fn wgc_throttle_drops_cursor_bursts_but_keeps_jittered_vsync() {
+        let interval = Duration::from_secs_f64(1.0 / 30.0); // 33.333 ms
+        let now = Instant::now();
+        // High-rate cursor movement at 8 ms and 16.6 ms must be dropped.
+        assert!(!should_accept_wgc_frame(Some(80_000), Some(0), now, Some(now), interval));
+        assert!(!should_accept_wgc_frame(Some(166_666), Some(0), now, Some(now), interval));
+        // Slight vsync jitter (32.0 ms vs 33.33 ms) should still be accepted
+        // so 30 fps does not collapse to 20 fps on a 60 Hz monitor.
+        assert!(should_accept_wgc_frame(Some(320_000), Some(0), now, Some(now), interval));
+        // Normal 33.33 ms frame accepted.
+        assert!(should_accept_wgc_frame(Some(333_333), Some(0), now, Some(now), interval));
+        // Non-monotonic driver timestamp resets cleanly.
+        assert!(should_accept_wgc_frame(Some(10_000), Some(500_000), now, Some(now), interval));
     }
 }

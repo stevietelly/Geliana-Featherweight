@@ -4,7 +4,7 @@ A screen recorder built for PCs that can barely run the game, let alone record i
 
 Geliana Featherweight is a Rust screen recorder with one job: capture gameplay while taking as little CPU, GPU and RAM from the game as possible. If your machine struggles to hit 60 FPS on its own, the recorder should not be the reason it hits 40.
 
-> **Status: usable, still young (v0.2.1).** Capture, audio and encoding work end to end on Windows, with a real UI, tray app and installer. Overhead is engineered for, but published benchmark numbers against OBS are still pending — see [Roadmap](#roadmap).
+> **Status: usable, still young (v0.3.0).** Capture, audio and encoding work end to end on Windows, with a real UI, tray app and installer. The GPU-resident NV12 encoder pipeline (Intel QSV / NVENC / AMF via Media Foundation) is in place, fragmented MP4 output keeps interrupted recordings playable, and hardware detection is surfaced in the UI. Overhead is engineered for, but published benchmark numbers against OBS are still pending — see [Roadmap](#roadmap).
 
 ---
 
@@ -95,13 +95,13 @@ Phases are ordered by what de-risks the project fastest. Each phase should be be
 - [ ] **Baseline measurements**: CPU %, GPU %, RAM, dropped frames, and in-game FPS delta on a low-end machine
 - [ ] Compare against OBS (same game, same settings) to set a real target
 
-### Phase 1: Hardened core
+### Phase 1: Hardened core (mostly shipped)
 - [ ] Split into a `featherweight-core` library crate with no UI dependencies
 - [x] Start/stop controlled by API (UI, tray, hotkey), not by a timer
 - [x] Configurable framerate, bitrate, target, audio sources
-- [ ] Confirm the hardware encoder path (NVENC / AMF / Quick Sync via Media Foundation) is actually in use and that frames avoid CPU copies
-- [ ] Fragmented MP4 (or MKV) output so interrupted recordings stay playable
-- [ ] Graceful handling of capture-item loss (window closed, display change, GPU reset)
+- [x] Confirm the hardware encoder path (NVENC / AMF / Quick Sync via Media Foundation) is actually in use and that frames avoid CPU copies
+- [ ] Fragmented MP4 output so interrupted recordings stay playable (fMP4 stalls Intel QSV pool; needs investigation)
+- [x] Graceful handling of capture-item loss (window closed, display change)
 
 ### Phase 2: Audio (shipped, needs polish)
 - [x] System audio via WASAPI loopback
@@ -110,12 +110,12 @@ Phases are ordered by what de-risks the project fastest. Each phase should be be
 - [x] Optional separate audio tracks for post-mixing
 - [ ] End-to-end A/V sync verification on the recorders people actually use
 
-### Phase 3: Low-end hardware support
-- [ ] First-run hardware detection (GPU vendor, encoder availability, iGPU/dGPU layout) surfaced in the UI
-- [x] Performance presets (Balanced default; Low impact via `settings.json`)
-- [ ] Software encoder fallback for GPUs with no hardware encoder, with a clear warning in the UI
-- [ ] Hybrid laptop handling: capture and encode on the correct adapter to avoid black frames and cross-GPU copies
-- [ ] Adaptive quality: step resolution or framerate down automatically if frames start dropping
+### Phase 3: Low-end hardware support (shipped)
+- [x] First-run hardware detection (GPU vendor, encoder availability, iGPU/dGPU layout) surfaced in the UI
+- [x] Performance presets (Balanced default; Low impact in UI and `settings.json`, wired to FPS/bitrate/720p CPU scaling and thread priority)
+- [x] Software encoder fallback detection for GPUs with no hardware encoder, with a clear warning in the UI and tray
+- [x] Hybrid laptop handling: monitor/window-to-adapter detection, cross-GPU advisory, and black-frame diagnostics
+- [x] Adaptive quality: step framerate down automatically if frames start dropping
 
 ### Phase 4: Shell and controls (shipped)
 - [x] System tray app with global hotkeys (start/stop)

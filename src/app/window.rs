@@ -30,7 +30,7 @@ use crate::{
         recorder::SessionStatus,
         windows::{WindowInfo, enumerate_windows},
     },
-    config::{AppConfig, CaptureTarget, NoiseSuppressionMethod},
+    config::{AppConfig, CaptureTarget, NoiseSuppressionMethod, Preset},
     hotkeys::{Shortcut, input_matches_polling},
     tray::{Tray, TrayEvent},
 };
@@ -107,6 +107,11 @@ pub struct FeatherweightApp {
     warning: Option<String>,
     /// Neutral, one-off hint (first run: where the tray icon lives).
     hint: Option<String>,
+    /// Whether the user dismissed the software-encoder warning banner.
+    sw_warning_dismissed: bool,
+    /// Capture target whose hybrid-GPU notice was dismissed, so switching to a
+    /// different target surfaces the notice again.
+    hybrid_notice_dismissed_for: Option<CaptureTarget>,
     /// Last known free bytes on the output volume; `None` = not yet queried or unavailable.
     disk_free: Option<u64>,
     /// Instant of the last disk check; we refresh at most once per second.
@@ -229,6 +234,8 @@ impl FeatherweightApp {
             open_windows: enumerate_windows(),
             warning: None,
             hint: None,
+            sw_warning_dismissed: false,
+            hybrid_notice_dismissed_for: None,
             disk_free: None,
             last_disk_check: std::time::Instant::now()
                 - std::time::Duration::from_secs(10), // force immediate first check
@@ -274,11 +281,15 @@ impl FeatherweightApp {
             // Bring to front when restoring from tray.
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         } else {
-            // No meters to feed while hidden; release the preview streams.
-            // Resetting the signature makes the next visible frame restart
-            // them if the config still has sources enabled.
+            // No meters or GPU textures needed while hidden in the tray;
+            // release them until the window is opened again.
             self.audio_preview = None;
             self.preview_signature = (false, false);
+            self.audio_levels = [0.0; 2];
+            self.thumb = None;
+            self.thumb_for = None;
+            self.thumb_resolution = None;
+            self.about.clear_textures();
 
             // A rebinding left open while the window hides would wait for a
             // key press indefinitely on reopen; cancel it and re-arm the
@@ -682,6 +693,30 @@ impl FeatherweightApp {
         // Settings view too, so save or preview errors stay visible.
         self.render_warning_bar(ui);
 
+        // Hardware notices: software-only encoding warning and hybrid-GPU
+        // cross-adapter advisory (dismissible with working × button).
+        if !self.sw_warning_dismissed {
+            if let Some(sw_warn) = self.shared.hardware.software_encoder_warning() {
+                if warning_box(ui, &sw_warn) {
+                    self.sw_warning_dismissed = true;
+                }
+                ui.add_space(4.0);
+            }
+        }
+        if self.hybrid_notice_dismissed_for.as_ref() != Some(&self.config.capture_target) {
+            if let Some(hybrid_warn) = self
+                .shared
+                .hardware
+                .match_target(&self.config.capture_target)
+                .warning()
+            {
+                if widgets::hint_box(ui, &hybrid_warn) {
+                    self.hybrid_notice_dismissed_for = Some(self.config.capture_target.clone());
+                }
+                ui.add_space(4.0);
+            }
+        }
+
         // First-run hint: where the app went, and how to pin the tray icon.
         if let Some(hint) = self.hint.clone() {
             if widgets::hint_box(ui, &hint) {
@@ -927,8 +962,8 @@ impl FeatherweightApp {
                     .on_hover_text(target);
                 }
 
-                // Size · rate · RAM, plus the capture resolution once known.
-                ui.horizontal(|ui| {
+                // Size · rate · RAM · FPS · drops, plus capture resolution & encoder.
+                ui.horizontal_wrapped(|ui| {
                     stat_chip(
                         ui,
                         &stats_readout(stats),
@@ -943,6 +978,22 @@ impl FeatherweightApp {
                             Color32::from_rgb(26, 29, 35),
                         );
                     }
+                    let enc_fg = if self.shared.hardware.has_hardware_encoder {
+                        MUTED
+                    } else {
+                        AMBER
+                    };
+                    let enc_bg = if self.shared.hardware.has_hardware_encoder {
+                        Color32::from_rgb(26, 29, 35)
+                    } else {
+                        Color32::from_rgb(60, 44, 0)
+                    };
+                    stat_chip(
+                        ui,
+                        self.shared.hardware.encoder_brand_label(),
+                        enc_fg,
+                        enc_bg,
+                    );
                 });
 
                 // Destination (hover = full path), Open folder, Stop.
@@ -1049,7 +1100,7 @@ impl FeatherweightApp {
                 ui.set_min_width(ui.available_width());
 
                 // Calculate a shared card height so both columns match.
-                let card_h = (ui.available_height() - 8.0).clamp(0.0, 480.0);
+                let card_h = (ui.available_height() - 8.0).clamp(0.0, 560.0);
 
                 ui.columns(2, |cols| {
                     // -------------------------------------------------------
@@ -1247,6 +1298,48 @@ impl FeatherweightApp {
 
                         // Cursor
                         toggle_row(ui, "Record cursor", &mut self.config.show_cursor);
+
+                        // Performance preset
+                        row(ui, "Preset", |ui| {
+                            let w = (ui.available_width() - ui.spacing().item_spacing.x) / 2.0;
+                            ui.add_sized(
+                                [w, CONTROL_HEIGHT],
+                                egui::Button::new("Balanced")
+                                    .selected(self.config.preset == Preset::Balanced),
+                            )
+                            .on_hover_text("Use your configured FPS, bitrate, and native resolution.")
+                            .clicked()
+                            .then(|| self.config.preset = Preset::Balanced);
+                            ui.add_sized(
+                                [w, CONTROL_HEIGHT],
+                                egui::Button::new("Low impact")
+                                    .selected(self.config.preset == Preset::LowImpact),
+                            )
+                            .on_hover_text(
+                                "Caps to 30 FPS / 4 Mbps, lowers capture thread priority, and scales CPU/GDI captures to 720p.",
+                            )
+                            .clicked()
+                            .then(|| self.config.preset = Preset::LowImpact);
+                        });
+
+                        // Detected hardware & encoder summary
+                        row(ui, "Hardware", |ui| {
+                            let summary = self.shared.hardware.summary_line();
+                            let color = if self.shared.hardware.has_hardware_encoder {
+                                MUTED
+                            } else {
+                                AMBER
+                            };
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(widgets::ellipsis(&summary, 36))
+                                        .size(11.5)
+                                        .color(color),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(summary);
+                        });
 
                         ui.add_space(6.0);
                         ui.separator();
@@ -1530,16 +1623,17 @@ impl FeatherweightApp {
             });
     }
 
-    /// Keeps the idle audio meters alive.
-    ///
-    /// Runs a lightweight WASAPI preview (loopback and/or microphone) that
-    /// measures live signal peaks while no recording is active, restarting
-    /// it whenever the enabled sources change and when the window becomes
-    /// visible again after being hidden. Levels are raw (pre-gain); the
-    /// volume sliders apply the gain themselves, so a meter shows what the
-    /// recording would capture at the current slider position.
-    fn update_window_and_audio(&mut self, _ctx: &egui::Context) {
-        let signature = (self.config.system_audio, self.config.microphone);
+    /// Keeps the idle audio meters alive *only* while the Settings view is
+    /// visible and no recording is active. On Recording/About or while hidden,
+    /// stops the WASAPI preview threads so the UI drops back from 20 Hz to
+    /// 1 Hz (or 0 Hz when hidden).
+    fn update_window_and_audio(&mut self, _ctx: &egui::Context, recording_active: bool) {
+        let active_preview = self.window_visible && self.view == View::Settings && !recording_active;
+        let signature = if active_preview {
+            (self.config.system_audio, self.config.microphone)
+        } else {
+            (false, false)
+        };
         if self.preview_signature != signature {
             self.preview_signature = signature;
             self.audio_preview = None;
@@ -1571,6 +1665,12 @@ fn stats_readout(stats: &SessionStats) -> String {
             Some(rate) => parts.push(format!("{size} · {}", crate::disk::format_rate(rate))),
             None => parts.push(size),
         }
+    }
+    if let Some(fps) = stats.active_fps {
+        parts.push(format!("{fps} FPS"));
+    }
+    if stats.dropped_frames > 0 {
+        parts.push(format!("{} dropped", stats.dropped_frames));
     }
     if let Some(ram) = stats.ram_bytes {
         parts.push(format!("RAM {}", crate::disk::format_bytes(ram)));
@@ -1644,7 +1744,7 @@ impl eframe::App for FeatherweightApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // Track whether any config field changed this frame so we save once
         // at the end rather than once per widget interaction.
-        let config_before = format!("{:?}", self.config);
+        let config_before = self.config.clone();
 
         // ------------------------------------------------------------------
         // Start-in-tray. `with_visible(false)` is only a hint to the windowing
@@ -1713,34 +1813,6 @@ impl eframe::App for FeatherweightApp {
             }
         }
 
-        // ------------------------------------------------------------------
-        // Idle audio meters: start/restart the preview as needed and read
-        // the latest peaks for the volume sliders.
-        // ------------------------------------------------------------------
-        self.update_window_and_audio(ui.ctx());
-
-        // ------------------------------------------------------------------
-        // Render
-        // ------------------------------------------------------------------
-        // Push the current session state into the tray (icon, enable rules,
-        // status line). Cheap no-op unless something changed.
-        self.tray.sync_session();
-
-        // Keep every view live: 1 s cadence for the readouts, ~20 Hz while
-        // the idle audio meters run. Lives here — not in a view — so it
-        // applies to all views.
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_secs(1));
-        if self.audio_preview.is_some() {
-            ui.ctx()
-                .request_repaint_after(std::time::Duration::from_millis(50));
-        }
-
-        // While a session runs, the Recording tab carries a red ● and the
-        // live elapsed time; and an Idle→active edge from a tray or hotkey
-        // start (while the window is visible) lands on the Recording view.
-        // A hidden window runs no frames, so this only fires when the user
-        // can see it.
         let status = self.shared.status.lock().unwrap().clone();
         let active = !matches!(status, SessionStatus::Idle);
         if active && !self.was_active {
@@ -1753,6 +1825,33 @@ impl eframe::App for FeatherweightApp {
             self.recordings_stale = true;
         }
         self.was_active = active;
+
+        // ------------------------------------------------------------------
+        // Idle audio meters: only active on the Settings tab while idle.
+        // ------------------------------------------------------------------
+        self.update_window_and_audio(ui.ctx(), active);
+
+        // ------------------------------------------------------------------
+        // Render
+        // ------------------------------------------------------------------
+        // Push the current session state into the tray (icon, enable rules,
+        // status line). Cheap no-op unless something changed.
+        self.tray.sync_session();
+
+        // Keep every view live while visible or recording.
+        // While hidden in the tray with no active session there is nothing to
+        // update, so skip the timer entirely — it would wake the event loop,
+        // keep the GPU context warm, and consume CPU for no visible benefit.
+        // Recording must still tick (stop-reason, disk stats) even when the
+        // window is hidden, so `active` overrides the visibility gate.
+        if self.window_visible || active {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs(1));
+        }
+        if self.audio_preview.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
+        }
 
         egui::Panel::top("tabs")
             .frame(
@@ -1814,7 +1913,7 @@ impl eframe::App for FeatherweightApp {
 
         // Save config if anything changed, and mirror it into the shared
         // snapshot so tray actions see the same values.
-        if format!("{:?}", self.config) != config_before {
+        if self.config != config_before {
             self.save_config();
             *self.shared.config.lock().unwrap() = self.config.clone();
         }

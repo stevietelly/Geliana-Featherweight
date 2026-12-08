@@ -33,18 +33,18 @@ enum Engine {
 }
 
 impl Engine {
-    /// Processes exactly [`FRAMES`] interleaved stereo f32 frames.
-    fn process(&mut self, data: &[u8]) -> Vec<u8> {
+    /// Processes exactly [`FRAMES`] interleaved stereo f32 frames in place
+    /// with zero heap allocations.
+    fn process_in_place(&mut self, data: &mut [u8]) {
         debug_assert_eq!(data.len(), FRAMES * STRIDE);
         match self {
-            Engine::Speex(denoiser) => denoiser.process(data),
+            Engine::Speex(denoiser) => denoiser.process_in_place(data),
             Engine::Rnnoise(states) => {
                 // nnnoiseless expects samples in the 16-bit range (±32768),
-                // not ±1.0; scale in and out.
+                // not ±1.0; scale in and out using stack buffers.
                 let scale = i16::MAX as f32;
-                let mut input = vec![0.0f32; FRAMES];
-                let mut output_samples = vec![0.0f32; FRAMES];
-                let mut output = vec![0u8; FRAMES * STRIDE];
+                let mut input = [0.0f32; FRAMES];
+                let mut output_samples = [0.0f32; FRAMES];
                 for (channel, state) in states.iter_mut().enumerate() {
                     let offset = channel * 4;
                     for (index, frame) in data.as_chunks::<STRIDE>().0.iter().enumerate() {
@@ -56,11 +56,9 @@ impl Engine {
                     state.process_frame(&mut output_samples, &input);
                     for (index, sample) in output_samples.iter().enumerate() {
                         let out = index * STRIDE + offset;
-                        output[out..out + 4]
-                            .copy_from_slice(&(sample / scale).to_le_bytes());
+                        data[out..out + 4].copy_from_slice(&(sample / scale).to_le_bytes());
                     }
                 }
-                output
             }
         }
     }
@@ -97,8 +95,7 @@ impl MicDenoiser {
         let block = FRAMES * STRIDE;
         for chunk in data.chunks_mut(block) {
             if chunk.len() == block {
-                let processed = self.engine.process(chunk);
-                chunk.copy_from_slice(&processed);
+                self.engine.process_in_place(chunk);
             }
         }
     }

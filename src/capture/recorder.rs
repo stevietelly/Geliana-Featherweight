@@ -27,7 +27,7 @@ use std::{
 };
 
 use crate::{
-    capture::pipeline,
+    capture::{hardware::HardwareProfile, pipeline},
     config::{AppConfig, CaptureTarget},
     filename,
     log,
@@ -106,6 +106,10 @@ pub enum RecorderEvent {
         /// late, and timing at handling would under-report the rate exactly
         /// when the machine is struggling.
         sampled_at: std::time::Instant,
+        /// Frames dropped/overrun during this session.
+        dropped_frames: u64,
+        /// Current effective target framerate (may step down via adaptive quality).
+        active_fps: u32,
     },
 
     /// A non-fatal audio warning occurred (device glitch, format mismatch).
@@ -161,6 +165,7 @@ impl RecorderManager {
     pub fn start(
         &mut self,
         config: AppConfig,
+        hardware: HardwareProfile,
         external_stop: Arc<AtomicBool>,
         mic_muted: Arc<AtomicBool>,
         wake: Arc<dyn Fn() + Send + Sync + 'static>,
@@ -175,7 +180,7 @@ impl RecorderManager {
 
         let handle = if simulate {
             // Simulated sessions have no audio to mute.
-            let _ = mic_muted;
+            let _ = (mic_muted, hardware);
             thread::Builder::new()
                 .name("recorder-simulated".into())
                 .spawn(move || {
@@ -186,7 +191,7 @@ impl RecorderManager {
             thread::Builder::new()
                 .name("recorder-worker".into())
                 .spawn(move || {
-                    worker(config, tx, stop, external_stop, mic_muted, wake);
+                    worker(config, hardware, tx, stop, external_stop, mic_muted, wake);
                 })
                 .expect("could not spawn recorder worker")
         };
@@ -289,6 +294,7 @@ impl Drop for RecorderManager {
 ///    sending the final event.
 fn worker(
     config: AppConfig,
+    hardware: HardwareProfile,
     tx: Sender<RecorderEvent>,
     internal_stop: Arc<AtomicBool>,
     external_stop: Arc<AtomicBool>,
@@ -308,6 +314,7 @@ fn worker(
     // Start the capture pipeline. Failure here is fatal for the session.
     let active = match pipeline::start_recording(
         &config,
+        &hardware,
         output_path.clone(),
         internal_stop.clone(),
         &mic_muted,
@@ -409,6 +416,8 @@ fn worker(
                 elapsed_secs,
                 file_size,
                 sampled_at,
+                dropped_frames: active.dropped_frames(),
+                active_fps: active.active_fps(),
             });
             wake();
         }
@@ -537,6 +546,8 @@ fn simulated_worker(
                 elapsed_secs,
                 file_size,
                 sampled_at,
+                dropped_frames: 0,
+                active_fps: config.fps,
             });
             wake();
         }

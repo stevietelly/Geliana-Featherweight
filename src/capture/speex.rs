@@ -55,9 +55,8 @@ impl SpeexDenoiser {
         Ok(denoiser)
     }
 
-    pub fn process(&mut self, data: &[u8]) -> Vec<u8> {
+    pub fn process_in_place(&mut self, data: &mut [u8]) {
         const STRIDE: usize = CHANNELS as usize * 4;
-        let mut output = vec![0; Self::FRAMES * STRIDE];
         for (channel, state) in self.channels.iter_mut().enumerate() {
             let mut samples = [0_i16; Self::FRAMES];
             for (index, frame) in data.as_chunks::<STRIDE>().0.iter().enumerate() {
@@ -68,11 +67,17 @@ impl SpeexDenoiser {
             unsafe { speex_preprocess_run(state.0.as_ptr(), samples.as_mut_ptr()) };
             for (index, sample) in samples.into_iter().enumerate() {
                 let offset = index * STRIDE + channel * 4;
-                output[offset..offset + 4]
+                data[offset..offset + 4]
                     .copy_from_slice(&(sample as f32 / 32768.0).to_le_bytes());
             }
         }
-        output
+    }
+
+    #[cfg(test)]
+    pub fn process(&mut self, data: &[u8]) -> Vec<u8> {
+        let mut out = data.to_vec();
+        self.process_in_place(&mut out);
+        out
     }
 }
 

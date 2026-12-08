@@ -236,6 +236,7 @@ mod tests {
             recorder: Mutex::new(RecorderManager::default()),
             hotkeys: Arc::new(HotkeyController::new(crate::hotkeys::Shortcuts::default())),
             show_requested: std::sync::atomic::AtomicBool::new(false),
+            hardware: crate::capture::hardware::HardwareProfile::default(),
         })
     }
 

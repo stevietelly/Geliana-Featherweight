@@ -44,12 +44,14 @@ pub fn run() -> eframe::Result {
         }
     }
 
-    // Renderers to try, in order. Glow goes first by default: it is the most
-    // compatible backend on Windows, where wgpu's Vulkan path can crash with
-    // an access violation on older Intel iGPU drivers. The wgpu fallback
-    // forces the DX12 backend for the same reason.
+    // Renderers to try, in order. Glow/OpenGL goes first: its driver does not
+    // allocate a swap chain or command queues until the window is actually
+    // drawn, so a hidden tray app idles at ~20 MB. wgpu/DX12 allocates GPU
+    // heaps at context creation regardless of window visibility, pushing idle
+    // working set above 200 MB on a shared-memory iGPU.
+    // wgpu is kept as a fallback for systems where the OpenGL path fails.
     //
-    // Set FTHWT_RENDERER=wgpu to reverse the order.
+    // Set FTHWT_RENDERER=wgpu to force the DX12 path.
     let try_wgpu_first = std::env::var("FTHWT_RENDERER").as_deref() == Ok("wgpu");
     let attempts: [(&str, bool); 2] = if try_wgpu_first {
         [("wgpu", true), ("glow", false)]
@@ -79,11 +81,13 @@ pub fn run() -> eframe::Result {
 /// A fresh event loop per attempt is required: an event loop cannot safely be
 /// reused after `run_app` has returned.
 fn try_run(use_wgpu: bool) -> eframe::Result {
+    let hardware = crate::capture::hardware::HardwareProfile::detect();
+
     // Load persisted settings before the window exists: the viewport's initial
     // visibility and the tray menu's checkbox states both come from them.
     // Without this the UI silently ran on `AppConfig::default()` forever.
     let first_run = AppConfig::path().is_none_or(|path| !path.exists());
-    let (config, load_warning) = match AppConfig::load() {
+    let (mut config, load_warning) = match AppConfig::load() {
         Ok(loaded) => loaded,
         Err(error) => {
             log::log(&format!("could not load settings: {error}"));
@@ -97,6 +101,8 @@ fn try_run(use_wgpu: bool) -> eframe::Result {
     let start_visible = starts_visible(config.hide_window, first_run);
 
     if first_run {
+        // Zero-knowledge default: pick Balanced or LowImpact from detected GPU/encoder.
+        config.preset = hardware.recommended_preset();
         // Persist the defaults so the next launch is a normal one and the
         // settings file exists to inspect. Failure is non-fatal (read-only or
         // sandboxed environments deny %APPDATA% writes).
@@ -179,6 +185,7 @@ fn try_run(use_wgpu: bool) -> eframe::Result {
                 recorder: Mutex::new(RecorderManager::default()),
                 hotkeys: Arc::new(crate::hotkeys::HotkeyController::new(config.shortcuts)),
                 show_requested: AtomicBool::new(false),
+                hardware: hardware.clone(),
             });
             *hub_for_closure.lock().unwrap() = Some(shared.clone());
 

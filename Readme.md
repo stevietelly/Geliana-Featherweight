@@ -110,12 +110,12 @@ Phases are ordered by what de-risks the project fastest. Each phase should be be
 - [x] Optional separate audio tracks for post-mixing
 - [ ] End-to-end A/V sync verification on the recorders people actually use
 
-### Phase 3: Low-end hardware support
-- [ ] First-run hardware detection (GPU vendor, encoder availability, iGPU/dGPU layout) surfaced in the UI
-- [x] Performance presets (Balanced default; Low impact via `settings.json`)
-- [ ] Software encoder fallback for GPUs with no hardware encoder, with a clear warning in the UI
-- [ ] Hybrid laptop handling: capture and encode on the correct adapter to avoid black frames and cross-GPU copies
-- [ ] Adaptive quality: step resolution or framerate down automatically if frames start dropping
+### Phase 3: Low-end hardware support (shipped)
+- [x] First-run hardware detection (GPU vendor, encoder availability, iGPU/dGPU layout) surfaced in the UI
+- [x] Performance presets (Balanced default; Low impact in UI and `settings.json`, wired to FPS/bitrate/720p CPU scaling and thread priority)
+- [x] Software encoder fallback detection for GPUs with no hardware encoder, with a clear warning in the UI and tray
+- [x] Hybrid laptop handling: monitor/window-to-adapter detection, cross-GPU advisory, and black-frame diagnostics
+- [x] Adaptive quality: step framerate down automatically if frames start dropping
 
 ### Phase 4: Shell and controls (shipped)
 - [x] System tray app with global hotkeys (start/stop)

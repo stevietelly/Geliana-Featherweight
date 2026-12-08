@@ -58,7 +58,7 @@ pub const SAMPLE_RATE: u32 = 48_000;
 pub const CHANNELS: u32 = 2;
 const FRAMES_PER_CHUNK: usize = 960;
 pub(crate) const BYTES_PER_FRAME: usize = CHANNELS as usize * std::mem::size_of::<f32>();
-const MAX_BUFFER_FRAMES: usize = SAMPLE_RATE as usize * 2;
+const MAX_BUFFER_FRAMES: usize = SAMPLE_RATE as usize * 3;
 // How long the mixer waits before emitting audio, to let WASAPI buffers fill.
 // 20ms is enough for WASAPI's ~10ms event cadence while keeping A/V in sync.
 // (Was 250ms, which caused a noticeable audio delay behind video.)
@@ -175,9 +175,22 @@ impl SourceBuffer {
         }
     }
 
-    fn take(&mut self, start: u64, frames: usize) -> Vec<u8> {
+    fn discard_before(&mut self, origin: u64) {
+        while self
+            .packets
+            .front()
+            .is_some_and(|packet| packet.end() <= origin)
+        {
+            self.queued_frames -= self.packets.pop_front().unwrap().frames();
+        }
+        self.consumed = self.consumed.max(origin);
+    }
+
+    fn take_into(&mut self, start: u64, frames: usize, output: &mut Vec<u8>) {
         let end = start + frames as u64;
-        let mut output = vec![0; frames * BYTES_PER_FRAME];
+        let byte_len = frames * BYTES_PER_FRAME;
+        output.resize(byte_len, 0);
+        output.fill(0);
         for packet in &self.packets {
             let from = start.max(packet.start);
             let to = end.min(packet.end());
@@ -197,7 +210,6 @@ impl SourceBuffer {
             self.queued_frames -= self.packets.pop_front().unwrap().frames();
         }
         self.consumed = end;
-        output
     }
 }
 
@@ -208,6 +220,7 @@ struct ClockStart {
 
 struct AudioClock {
     start: OnceLock<ClockStart>,
+    origin_frame: OnceLock<u64>,
     end: OnceLock<Instant>,
     latency: Duration,
 }
@@ -216,6 +229,7 @@ impl Default for AudioClock {
     fn default() -> Self {
         Self {
             start: OnceLock::new(),
+            origin_frame: OnceLock::new(),
             end: OnceLock::new(),
             latency: DEFAULT_MIX_LATENCY,
         }
@@ -223,6 +237,15 @@ impl Default for AudioClock {
 }
 
 impl AudioClock {
+    fn set_video_origin_qpc(&self, qpc_100ns: u64) {
+        let Some(start) = self.start.get() else {
+            return;
+        };
+        let delta_100ns = qpc_100ns.saturating_sub(start.qpc_100ns);
+        let frame = (u128::from(delta_100ns) * u128::from(SAMPLE_RATE) / 10_000_000) as u64;
+        let _ = self.origin_frame.set(frame);
+    }
+
     fn stop(&self) {
         self.end.get_or_init(Instant::now);
     }
@@ -247,7 +270,7 @@ impl AudioClock {
     }
 }
 
-fn qpc_100ns() -> Result<u64, windows::core::Error> {
+pub(crate) fn qpc_100ns() -> Result<u64, windows::core::Error> {
     let mut counter = 0;
     let mut frequency = 0;
     unsafe {
@@ -311,28 +334,23 @@ fn float_to_i16(value: f32) -> i16 {
     (value.clamp(-1.0, 1.0) * i16::MAX as f32).round() as i16
 }
 
-fn f32_to_i16_pcm(data: &[u8], volume: f32) -> Vec<u8> {
-    data.as_chunks::<4>()
-        .0
-        .iter()
-        .flat_map(|sample| {
-            let val = f32::from_le_bytes(*sample) * volume;
-            float_to_i16(val).to_le_bytes()
-        })
-        .collect()
+fn f32_to_i16_pcm_into(data: &[u8], volume: f32, out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(data.len() / 2);
+    for sample in data.as_chunks::<4>().0 {
+        let val = f32::from_le_bytes(*sample) * volume;
+        out.extend_from_slice(&float_to_i16(val).to_le_bytes());
+    }
 }
 
-fn mix_f32(a: &[u8], b: &[u8], a_volume: f32, b_volume: f32) -> Vec<u8> {
-    a.as_chunks::<4>()
-        .0
-        .iter()
-        .zip(b.as_chunks::<4>().0.iter())
-        .flat_map(|(a, b)| {
-            let a = f32::from_le_bytes(*a) * a_volume;
-            let b = f32::from_le_bytes(*b) * b_volume;
-            float_to_i16(a + b).to_le_bytes()
-        })
-        .collect()
+fn mix_f32_into(a: &[u8], b: &[u8], a_volume: f32, b_volume: f32, out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(a.len() / 2);
+    for (a, b) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0.iter()) {
+        let a = f32::from_le_bytes(*a) * a_volume;
+        let b = f32::from_le_bytes(*b) * b_volume;
+        out.extend_from_slice(&float_to_i16(a + b).to_le_bytes());
+    }
 }
 
 type SourceBuffers = [Arc<Mutex<SourceBuffer>>; 2];
@@ -348,9 +366,38 @@ struct AudioMixer {
     denoiser: Option<MicDenoiser>,
     microphone_gate: MicrophoneGate,
     position: u64,
+    /// Pre-allocated scratch buffers reused on every 20 ms tick so the audio
+    /// writer thread performs zero heap allocations while recording.
+    sys_scratch: Vec<u8>,
+    mic_scratch: Vec<u8>,
+    primary_scratch: Vec<u8>,
+    secondary_scratch: Vec<u8>,
 }
 
 impl AudioMixer {
+    fn new(
+        buffers: SourceBuffers,
+        volumes: [f32; 2],
+        mic_muted: Arc<AtomicBool>,
+        denoiser: Option<MicDenoiser>,
+        microphone_gate: MicrophoneGate,
+    ) -> Self {
+        let f32_bytes = FRAMES_PER_CHUNK * BYTES_PER_FRAME;
+        let i16_bytes = FRAMES_PER_CHUNK * CHANNELS as usize * std::mem::size_of::<i16>();
+        Self {
+            buffers,
+            volumes,
+            mic_muted,
+            denoiser,
+            microphone_gate,
+            position: 0,
+            sys_scratch: Vec::with_capacity(f32_bytes),
+            mic_scratch: Vec::with_capacity(f32_bytes),
+            primary_scratch: Vec::with_capacity(i16_bytes),
+            secondary_scratch: Vec::with_capacity(i16_bytes),
+        }
+    }
+
     /// Effective mic gain: zero while muted, otherwise the configured gain.
     fn mic_volume(&self) -> f32 {
         if self.mic_muted.load(Ordering::Relaxed) {
@@ -360,35 +407,61 @@ impl AudioMixer {
         }
     }
 
+    /// Aligns the mixer's read cursor to the first video frame's audio-timeline
+    /// index and discards any older pre-roll packets.
+    fn set_origin(&mut self, origin: u64) {
+        for buf in &self.buffers {
+            buf.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .discard_before(origin);
+        }
+        self.position = origin;
+    }
+
     fn drain_to(
         &mut self,
         target: u64,
+        finalizing: bool,
         send: &mut impl FnMut(&[u8]) -> Result<(), String>,
         secondary_send: &mut Option<Box<dyn FnMut(&[u8]) -> Result<(), String> + Send>>,
     ) -> Result<(), String> {
-        while self.position < target {
+        // Keep mid-recording emissions to exact FRAMES_PER_CHUNK (960 frames =
+        // 20 ms) chunks so MicDenoiser always receives full 480-frame blocks;
+        // only the final flush drains a trailing partial chunk.
+        while if finalizing {
+            self.position < target
+        } else {
+            target.saturating_sub(self.position) >= FRAMES_PER_CHUNK as u64
+        } {
             let frames = (target - self.position).min(FRAMES_PER_CHUNK as u64) as usize;
-            let a = self.buffers[0]
+            self.buffers[0]
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .take(self.position, frames);
-            let mut b = self.buffers[1]
+                .take_into(self.position, frames, &mut self.sys_scratch);
+            self.buffers[1]
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .take(self.position, frames);
+                .take_into(self.position, frames, &mut self.mic_scratch);
             if let Some(denoiser) = &mut self.denoiser {
-                denoiser.process(&mut b);
+                denoiser.process(&mut self.mic_scratch);
             }
-            self.microphone_gate.apply(&mut b);
+            self.microphone_gate.apply(&mut self.mic_scratch);
 
+            let mic_vol = self.mic_volume();
             if let Some(sec) = secondary_send.as_mut() {
-                let sys_pcm = f32_to_i16_pcm(&a, self.volumes[0]);
-                send(&sys_pcm)?;
-                let mic_pcm = f32_to_i16_pcm(&b, self.mic_volume());
-                sec(&mic_pcm)?;
+                f32_to_i16_pcm_into(&self.sys_scratch, self.volumes[0], &mut self.primary_scratch);
+                send(&self.primary_scratch)?;
+                f32_to_i16_pcm_into(&self.mic_scratch, mic_vol, &mut self.secondary_scratch);
+                sec(&self.secondary_scratch)?;
             } else {
-                let mixed = mix_f32(&a, &b, self.volumes[0], self.mic_volume());
-                send(&mixed)?;
+                mix_f32_into(
+                    &self.sys_scratch,
+                    &self.mic_scratch,
+                    self.volumes[0],
+                    mic_vol,
+                    &mut self.primary_scratch,
+                );
+                send(&self.primary_scratch)?;
             }
             self.position += frames as u64;
 
@@ -531,6 +604,13 @@ impl AudioPipeline {
         };
     }
 
+    /// Anchors the audio timeline's `t = 0` to the first video frame's QPC
+    /// timestamp (in 100 ns ticks). Audio captured before this instant is
+    /// discarded, and emission begins immediately from this exact point.
+    pub fn set_video_origin_qpc(&self, qpc_100ns: u64) {
+        self.clock.set_video_origin_qpc(qpc_100ns);
+    }
+
     #[allow(dead_code)]
     pub fn begin_with_sink(
         &mut self,
@@ -562,17 +642,15 @@ impl AudioPipeline {
         let clock = self.clock.clone();
         let stop = self.stop.clone();
         let done = self.sources_done.clone();
-        let mut mixer = AudioMixer {
-            buffers: self.buffers.clone(),
-            volumes: self.volumes,
-            mic_muted: self
-                .mic_muted
+        let mut mixer = AudioMixer::new(
+            self.buffers.clone(),
+            self.volumes,
+            self.mic_muted
                 .clone()
                 .unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
-            denoiser: self.mic_denoiser.take(),
-            microphone_gate: MicrophoneGate::new(self.mic_gate_db),
-            position: 0,
-        };
+            self.mic_denoiser.take(),
+            MicrophoneGate::new(self.mic_gate_db),
+        );
 
         let qpc = qpc_100ns().map_err(std::io::Error::other)?;
         self.clock
@@ -593,11 +671,18 @@ impl AudioPipeline {
                     let _com = ComGuard;
                     let _scheduling = AudioScheduling::enter();
 
-                    log::log("audio: writer thread running; feeding samples to encoder");
+                    log::log("audio: writer thread running; waiting for video origin to align A/V");
 
+                    let mut origin_applied = false;
                     while !stop.load(Ordering::Acquire) {
-                        let target = clock.frames(false);
-                        mixer.drain_to(target, &mut primary_send, &mut secondary_send)?;
+                        if let Some(&origin) = clock.origin_frame.get() {
+                            if !origin_applied {
+                                mixer.set_origin(origin);
+                                origin_applied = true;
+                            }
+                            let target = clock.frames(false);
+                            mixer.drain_to(target, false, &mut primary_send, &mut secondary_send)?;
+                        }
                         thread::sleep(Duration::from_millis(5));
                     }
 
@@ -606,7 +691,17 @@ impl AudioPipeline {
                     while !done.load(Ordering::Acquire) {
                         thread::sleep(Duration::from_millis(2));
                     }
-                    mixer.drain_to(clock.frames(true), &mut primary_send, &mut secondary_send)?;
+                    if let Some(&origin) = clock.origin_frame.get() {
+                        if !origin_applied {
+                            mixer.set_origin(origin);
+                        }
+                        mixer.drain_to(
+                            clock.frames(true),
+                            true,
+                            &mut primary_send,
+                            &mut secondary_send,
+                        )?;
+                    }
                     log::log(&format!(
                         "audio: writer finished. Total audio frames encoded: {}",
                         mixer.position
@@ -824,4 +919,124 @@ pub(crate) fn read_capture_packet(
     }
 
     Ok((result?, info))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_constant_packet(start: u64, frames: usize, value: f32) -> AudioPacket {
+        let mut data = Vec::with_capacity(frames * BYTES_PER_FRAME);
+        for _ in 0..frames * CHANNELS as usize {
+            data.extend_from_slice(&value.to_le_bytes());
+        }
+        AudioPacket { start, data }
+    }
+
+    #[test]
+    fn clock_origin_maps_qpc_delta_to_audio_frames() {
+        let clock = AudioClock::default();
+        let _ = clock.start.set(ClockStart {
+            instant: Instant::now(),
+            qpc_100ns: 10_000_000,
+        });
+        // 250 ms after clock start => 12,000 frames at 48 kHz.
+        clock.set_video_origin_qpc(12_500_000);
+        assert_eq!(clock.origin_frame.get().copied(), Some(12_000));
+    }
+
+    #[test]
+    fn mixer_set_origin_discards_preroll_and_aligns_both_sinks() {
+        let sys_buf = Arc::new(Mutex::new(SourceBuffer {
+            enabled: true,
+            ..Default::default()
+        }));
+        let mic_buf = Arc::new(Mutex::new(SourceBuffer {
+            enabled: true,
+            ..Default::default()
+        }));
+
+        // Push pre-origin audio (0..960 frames, amplitude 0.25) and
+        // post-origin audio (960..2880 frames, amplitude 0.5).
+        sys_buf
+            .lock()
+            .unwrap()
+            .push(make_constant_packet(0, 960, 0.25));
+        sys_buf
+            .lock()
+            .unwrap()
+            .push(make_constant_packet(960, 1920, 0.5));
+        mic_buf
+            .lock()
+            .unwrap()
+            .push(make_constant_packet(0, 960, 0.25));
+        mic_buf
+            .lock()
+            .unwrap()
+            .push(make_constant_packet(960, 1920, 0.5));
+
+        let mut mixer = AudioMixer::new(
+            [sys_buf.clone(), mic_buf.clone()],
+            [1.0, 1.0],
+            Arc::new(AtomicBool::new(false)),
+            None,
+            MicrophoneGate::new(None),
+        );
+
+        // Video frame 0 landed at frame 960.
+        mixer.set_origin(960);
+        assert_eq!(mixer.position, 960);
+
+        let mut primary = Vec::new();
+        let secondary_bytes = Arc::new(Mutex::new(Vec::new()));
+        let sec_capture = secondary_bytes.clone();
+        let mut secondary: Option<Box<dyn FnMut(&[u8]) -> Result<(), String> + Send>> =
+            Some(Box::new(move |data: &[u8]| {
+                sec_capture.lock().unwrap().extend_from_slice(data);
+                Ok(())
+            }));
+
+        // Target is 960 + 960 + 200 (one full chunk + 200 partial frames).
+        // Non-finalizing drain must emit only the full 960-frame chunk.
+        mixer
+            .drain_to(
+                2120,
+                false,
+                &mut |data| {
+                    primary.extend_from_slice(data);
+                    Ok(())
+                },
+                &mut secondary,
+            )
+            .unwrap();
+
+        let bytes_per_i16_frame = CHANNELS as usize * std::mem::size_of::<i16>();
+        assert_eq!(primary.len(), FRAMES_PER_CHUNK * bytes_per_i16_frame);
+        assert_eq!(
+            secondary_bytes.lock().unwrap().len(),
+            FRAMES_PER_CHUNK * bytes_per_i16_frame
+        );
+        // Verify emitted sample comes from the post-origin 0.5 amplitude packet,
+        // not the discarded 0.25 pre-roll.
+        let first_sample = i16::from_le_bytes([primary[0], primary[1]]);
+        assert!((first_sample - (0.5 * i16::MAX as f32).round() as i16).abs() <= 1);
+
+        // Finalizing drain flushes the remaining 200 frames.
+        mixer
+            .drain_to(
+                2120,
+                true,
+                &mut |data| {
+                    primary.extend_from_slice(data);
+                    Ok(())
+                },
+                &mut secondary,
+            )
+            .unwrap();
+        assert_eq!(primary.len(), (FRAMES_PER_CHUNK + 200) * bytes_per_i16_frame);
+        assert_eq!(
+            secondary_bytes.lock().unwrap().len(),
+            (FRAMES_PER_CHUNK + 200) * bytes_per_i16_frame
+        );
+    }
 }

@@ -445,6 +445,26 @@ impl GraphicsCaptureApiHandler for WgcCapture {
 
         Ok(())
     }
+
+    fn on_closed(&mut self) -> Result<(), Self::Error> {
+        // The WGC capture item was destroyed (window closed, monitor
+        // disconnected, or GPU reset) while recording was still running.
+        // Trigger a graceful stop: set the stop flag so the recorder loop
+        // exits, and record the reason so the UI can explain the automatic
+        // stop instead of showing a generic "Recording stopped" message.
+        log::log("WGC: capture item closed mid-recording; stopping session.");
+        self.stop.store(true, Ordering::Release);
+        // Encode the reason in `finalization_error` so the recorder worker
+        // surfaces it to the UI via `SessionStatus::Idle { last_error }`.
+        // This mirrors the pattern used for encoder/disk errors above.
+        let mut err = self.finalization_error.lock().unwrap();
+        if err.is_none() {
+            *err = Some(
+                "Recording stopped: the captured window or display was closed.".to_owned(),
+            );
+        }
+        Ok(())
+    }
 }
 
 impl Drop for WgcCapture {

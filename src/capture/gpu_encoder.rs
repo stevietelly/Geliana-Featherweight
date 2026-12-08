@@ -42,7 +42,7 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
     MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
     MF_SA_D3D11_AWARE, MF_SINK_WRITER_D3D_MANAGER, MF_VERSION, MFMediaType_Audio,
-    MFMediaType_Video,
+    MFMediaType_Video, MFTranscodeContainerType_FMPEG4, MF_TRANSCODE_CONTAINERTYPE,
 };
 use windows::Win32::System::Com::{
     CoInitializeEx, CoTaskMemFree, CoUninitialize, COINIT_MULTITHREADED,
@@ -1099,6 +1099,16 @@ fn try_create_sink_writer(
         attrs
             .SetUINT32(&MF_LOW_LATENCY, 1)
             .map_err(|e| format!("SetUINT32(MF_LOW_LATENCY) failed: {e}"))?;
+        // Fragmented MP4 (fMP4): each GOPs worth of data is written as a
+        // self-contained `moof`+`mdat` fragment rather than accumulating the
+        // entire `moov` table in memory and writing it at the end.
+        // A recording that is killed, power-lost, or stopped via on_closed
+        // is playable up to the last completed fragment instead of being
+        // completely unreadable. Fragment duration follows the GOP size set
+        // by ICodecAPI (2 s by default via CODECAPI_AVEncMPVGOPSize).
+        attrs
+            .SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_FMPEG4)
+            .map_err(|e| format!("SetGUID(FMPEG4) failed: {e}"))?;
     }
 
     let url = HSTRING::from(&config.output_path);

@@ -40,7 +40,10 @@ use std::{
 use eframe::egui::Context;
 
 use crate::{
-    capture::recorder::{RecorderEvent, RecorderManager, SessionStatus},
+    capture::{
+        hardware::HardwareProfile,
+        recorder::{RecorderEvent, RecorderManager, SessionStatus},
+    },
     config::AppConfig,
     disk::{self, GrowthEstimator},
     hotkeys::HotkeyController,
@@ -135,6 +138,10 @@ pub struct SessionStats {
     /// separate-track staging file the encoder writes), which is what the UI
     /// shows and what Open folder opens.
     pub output_path: Option<PathBuf>,
+    /// Dropped/overrun frames counted during the active session.
+    pub dropped_frames: u64,
+    /// Current effective target FPS (reflects preset caps & adaptive step-down).
+    pub active_fps: Option<u32>,
 }
 
 // ---------------------------------------------------------------------------
@@ -194,6 +201,8 @@ pub struct SessionShared {
     /// instance to surface its window (see `app::single_instance`). The
     /// window polls and clears it each frame, calling Visible + Focus.
     pub show_requested: AtomicBool,
+    /// Detected GPU layout and Media Foundation H.264 encoder availability.
+    pub hardware: HardwareProfile,
 }
 
 impl SessionShared {
@@ -231,6 +240,7 @@ impl SessionShared {
         recorder.clear();
         let rx = recorder.start(
             config.clone(),
+            self.hardware.clone(),
             self.stop_flag.clone(),
             self.mic_muted.clone(),
             wake,
@@ -320,6 +330,8 @@ pub fn spawn_pump(rx: Receiver<RecorderEvent>, shared: Arc<SessionShared>, sessi
                         elapsed_secs,
                         file_size,
                         sampled_at,
+                        dropped_frames,
+                        active_fps,
                     } => {
                         {
                             let mut status = shared.status.lock().unwrap();
@@ -344,6 +356,8 @@ pub fn spawn_pump(rx: Receiver<RecorderEvent>, shared: Arc<SessionShared>, sessi
                         // One OS memory query per second, same cadence as the
                         // disk sample; the readout never needs this fresher.
                         stats.ram_bytes = mem::process_working_set();
+                        stats.dropped_frames = dropped_frames;
+                        stats.active_fps = Some(active_fps);
                         let disk_critical = stats.disk_critical;
                         {
                             // The stats are rebuilt from the tick's inputs;
@@ -460,6 +474,8 @@ fn compose_stats(
         // not from the tick's numbers); cleared with the rest on finish.
         target_title: None,
         output_path: None,
+        dropped_frames: 0,
+        active_fps: None,
     }
 }
 
@@ -537,6 +553,7 @@ mod tests {
             recorder: Mutex::new(RecorderManager::default()),
             hotkeys: Arc::new(HotkeyController::new(config.shortcuts)),
             show_requested: AtomicBool::new(false),
+            hardware: HardwareProfile::default(),
         })
     }
 

@@ -47,6 +47,11 @@ impl AboutView {
         Self { icon: None }
     }
 
+    /// Drops the cached GPU icon texture when the window hides to the tray.
+    pub fn clear_textures(&mut self) {
+        self.icon = None;
+    }
+
     /// Renders the identity card and the collapsible license groups.
     pub fn render(&mut self, ui: &mut egui::Ui) {
         // Cloned (cheap) so the view can pass `ui` on mutably while still

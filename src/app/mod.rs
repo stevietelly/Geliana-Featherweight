@@ -79,11 +79,13 @@ pub fn run() -> eframe::Result {
 /// A fresh event loop per attempt is required: an event loop cannot safely be
 /// reused after `run_app` has returned.
 fn try_run(use_wgpu: bool) -> eframe::Result {
+    let hardware = crate::capture::hardware::HardwareProfile::detect();
+
     // Load persisted settings before the window exists: the viewport's initial
     // visibility and the tray menu's checkbox states both come from them.
     // Without this the UI silently ran on `AppConfig::default()` forever.
     let first_run = AppConfig::path().is_none_or(|path| !path.exists());
-    let (config, load_warning) = match AppConfig::load() {
+    let (mut config, load_warning) = match AppConfig::load() {
         Ok(loaded) => loaded,
         Err(error) => {
             log::log(&format!("could not load settings: {error}"));
@@ -97,6 +99,8 @@ fn try_run(use_wgpu: bool) -> eframe::Result {
     let start_visible = starts_visible(config.hide_window, first_run);
 
     if first_run {
+        // Zero-knowledge default: pick Balanced or LowImpact from detected GPU/encoder.
+        config.preset = hardware.recommended_preset();
         // Persist the defaults so the next launch is a normal one and the
         // settings file exists to inspect. Failure is non-fatal (read-only or
         // sandboxed environments deny %APPDATA% writes).
@@ -179,6 +183,7 @@ fn try_run(use_wgpu: bool) -> eframe::Result {
                 recorder: Mutex::new(RecorderManager::default()),
                 hotkeys: Arc::new(crate::hotkeys::HotkeyController::new(config.shortcuts)),
                 show_requested: AtomicBool::new(false),
+                hardware: hardware.clone(),
             });
             *hub_for_closure.lock().unwrap() = Some(shared.clone());
 

@@ -179,7 +179,14 @@ impl Tray {
             (config.microphone, config.separate_audio_tracks, config.force_gdi)
         };
 
-        let view = SessionView::new(&status, &stats, mic, mic_muted, stop_reason.as_ref());
+        let view = SessionView::new(
+            &status,
+            &stats,
+            mic,
+            mic_muted,
+            stop_reason.as_ref(),
+            self.shared.hardware.encoder_short_label(),
+        );
 
         let mut applied = self.applied.borrow_mut();
 
@@ -264,6 +271,7 @@ impl SessionView {
         mic_on: bool,
         mic_muted: bool,
         stop_reason: Option<&StopReason>,
+        encoder_short: &str,
     ) -> Self {
         let recording = matches!(
             status,
@@ -277,10 +285,7 @@ impl SessionView {
                 stats.free_bytes,
                 stats.eta_secs.map(|secs| secs as f64 / 60.0),
                 stats.disk_warn,
-                // The pipeline does not report which encoder it negotiated
-                // (Media Foundation picks hardware or software internally), so
-                // naming one here would be a guess. Empty = leave it out.
-                "",
+                encoder_short,
                 "MP4",
                 mic_state(mic_on, mic_muted),
             ),
@@ -518,7 +523,14 @@ mod win {
         let stop_reason = shared.stop_reason.lock().unwrap().clone();
         let mic = shared.mic_track_on.load(Ordering::Relaxed);
         let mic_muted = shared.mic_muted.load(Ordering::Relaxed);
-        let view = super::SessionView::new(&status, &stats, mic, mic_muted, stop_reason.as_ref());
+        let view = super::SessionView::new(
+            &status,
+            &stats,
+            mic,
+            mic_muted,
+            stop_reason.as_ref(),
+            shared.hardware.encoder_short_label(),
+        );
         super::apply_session_state(menu.get(), tray.get(), &view);
     }
 }

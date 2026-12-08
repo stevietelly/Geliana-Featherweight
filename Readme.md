@@ -95,12 +95,12 @@ Phases are ordered by what de-risks the project fastest. Each phase should be be
 - [ ] **Baseline measurements**: CPU %, GPU %, RAM, dropped frames, and in-game FPS delta on a low-end machine
 - [ ] Compare against OBS (same game, same settings) to set a real target
 
-### Phase 1: Hardened core (shipped, minus core/lib split)
+### Phase 1: Hardened core (mostly shipped)
 - [ ] Split into a `featherweight-core` library crate with no UI dependencies
 - [x] Start/stop controlled by API (UI, tray, hotkey), not by a timer
 - [x] Configurable framerate, bitrate, target, audio sources
 - [x] Confirm the hardware encoder path (NVENC / AMF / Quick Sync via Media Foundation) is actually in use and that frames avoid CPU copies
-- [x] Fragmented MP4 output so interrupted recordings stay playable
+- [ ] Fragmented MP4 output so interrupted recordings stay playable (fMP4 stalls Intel QSV pool; needs investigation)
 - [x] Graceful handling of capture-item loss (window closed, display change)
 
 ### Phase 2: Audio (shipped, needs polish)

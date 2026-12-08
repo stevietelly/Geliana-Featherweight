@@ -85,7 +85,7 @@ pub enum Preset {
 /// `#[serde(default)]` means every field falls back to the matching value in
 /// [`AppConfig::default`] when it is missing from an older settings file, which
 /// keeps the app working across upgrades that add new options.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     /// Index of the display to capture (1-based, as presented by the UI).

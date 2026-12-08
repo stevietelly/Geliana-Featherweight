@@ -1838,10 +1838,16 @@ impl eframe::App for FeatherweightApp {
         // status line). Cheap no-op unless something changed.
         self.tray.sync_session();
 
-        // Keep every view live: 1 s cadence for the readouts, ~20 Hz while
-        // the Settings audio meters run.
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_secs(1));
+        // Keep every view live while visible or recording.
+        // While hidden in the tray with no active session there is nothing to
+        // update, so skip the timer entirely — it would wake the event loop,
+        // keep the GPU context warm, and consume CPU for no visible benefit.
+        // Recording must still tick (stop-reason, disk stats) even when the
+        // window is hidden, so `active` overrides the visibility gate.
+        if self.window_visible || active {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_secs(1));
+        }
         if self.audio_preview.is_some() {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_millis(50));

@@ -45,16 +45,19 @@ pub fn run() -> eframe::Result {
     }
 
     // Renderers to try, in order. Glow goes first by default: it is the most
-    // compatible backend on Windows, where wgpu's Vulkan path can crash with
-    // an access violation on older Intel iGPU drivers. The wgpu fallback
-    // forces the DX12 backend for the same reason.
+    // wgpu/DX12 is tried first: on Windows it uses shared system RAM rather
+    // than a dedicated GPU heap, which keeps idle tray memory much lower than
+    // the OpenGL driver's shared pages. The DX12 backend is pinned in
+    // `wgpu_options()` to avoid the Vulkan access-violation seen on some Intel
+    // iGPU drivers. Glow/OpenGL is kept as the fallback for systems where
+    // DX12 initialisation fails.
     //
-    // Set FTHWT_RENDERER=wgpu to reverse the order.
-    let try_wgpu_first = std::env::var("FTHWT_RENDERER").as_deref() == Ok("wgpu");
-    let attempts: [(&str, bool); 2] = if try_wgpu_first {
-        [("wgpu", true), ("glow", false)]
-    } else {
+    // Set FTHWT_RENDERER=glow to force the OpenGL path.
+    let try_glow_first = std::env::var("FTHWT_RENDERER").as_deref() == Ok("glow");
+    let attempts: [(&str, bool); 2] = if try_glow_first {
         [("glow", false), ("wgpu", true)]
+    } else {
+        [("wgpu", true), ("glow", false)]
     };
 
     let mut last_err: Option<eframe::Error> = None;

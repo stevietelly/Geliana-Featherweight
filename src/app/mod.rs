@@ -44,20 +44,19 @@ pub fn run() -> eframe::Result {
         }
     }
 
-    // Renderers to try, in order. Glow goes first by default: it is the most
-    // wgpu/DX12 is tried first: on Windows it uses shared system RAM rather
-    // than a dedicated GPU heap, which keeps idle tray memory much lower than
-    // the OpenGL driver's shared pages. The DX12 backend is pinned in
-    // `wgpu_options()` to avoid the Vulkan access-violation seen on some Intel
-    // iGPU drivers. Glow/OpenGL is kept as the fallback for systems where
-    // DX12 initialisation fails.
+    // Renderers to try, in order. Glow/OpenGL goes first: its driver does not
+    // allocate a swap chain or command queues until the window is actually
+    // drawn, so a hidden tray app idles at ~20 MB. wgpu/DX12 allocates GPU
+    // heaps at context creation regardless of window visibility, pushing idle
+    // working set above 200 MB on a shared-memory iGPU.
+    // wgpu is kept as a fallback for systems where the OpenGL path fails.
     //
-    // Set FTHWT_RENDERER=glow to force the OpenGL path.
-    let try_glow_first = std::env::var("FTHWT_RENDERER").as_deref() == Ok("glow");
-    let attempts: [(&str, bool); 2] = if try_glow_first {
-        [("glow", false), ("wgpu", true)]
-    } else {
+    // Set FTHWT_RENDERER=wgpu to force the DX12 path.
+    let try_wgpu_first = std::env::var("FTHWT_RENDERER").as_deref() == Ok("wgpu");
+    let attempts: [(&str, bool); 2] = if try_wgpu_first {
         [("wgpu", true), ("glow", false)]
+    } else {
+        [("glow", false), ("wgpu", true)]
     };
 
     let mut last_err: Option<eframe::Error> = None;
